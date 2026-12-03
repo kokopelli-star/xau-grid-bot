@@ -1,0 +1,675 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © katchinakt
+//
+// ============================================================================
+// [kt] ZigZag Break Target v4 (Counter HTF + Multi-Filter Guard)
+// ----------------------------------------------------------------------------
+// v3 からの変更点
+//   ⑱ 既定値を 1分足 XAUUSD 自動売買向けに最適化（minRangeAtr=2.0, entryEdge="mid",
+//      minRR=0.8, useCancelSL=true, useExpire=true / 45本, useCancelStale=true,
+//      NYロールオーバー除外 exSessOn=true / 1645-1815 America/New_York）
+//   ⑲ 暴走トレンド回避フィルタを追加（上位足 ADX 上限 / 2段目上位足 大局EMAガード）
+//   ⑳ ボラティリティ・最小SL距離フィルタを追加（最小SL距離ガード / ATR急拡大スパイク比上限）
+//   ㉑ ブレイク品質・過熱確認フィルタを追加（ブレイク足オーバーシュート除外 / エントリー時RSI過熱確認）
+//   ㉒ エントリー時環境再検証（セッション/ボラ再チェック・セッション外即失効）と
+//      連発防止クールダウンを追加
+//   ㉓ エッジケース・非リペイント堅牢化：
+//      - ZigZag ピボット状態更新とライン描画を確定足（barstate.isconfirmed）限定化
+//      - 設定整合性チェック（levelsOk）を追加し、逆転設定を reason:"levels" で安全遮断
+//      - confirm モードの SL 先着優先修正、touch モードの始値ギャップ SL 貫通ガード追加
+//      - エントリー価格健全性チェックと実測 RR（rrActual）出力
+//      - ステータスパネルを 14 行へ拡張（全フィルタ状態を一覧表示）
+//
+// v2 からの変更点 (v3)
+//   ⑩ htfMode に counter を追加（既定）。上位足トレンドがブレイク方向に揃った
+//      「勢いのあるブレイク」の行き過ぎだけを逆張り対象にする。
+//   ⑪ zoneQueue の既定を replace に変更（新しいブレイクを取りこぼさない）
+//   ⑫ フィルタ除外ゾーンは既定で描画・通知しない（showFiltered / alertFiltered = false）
+//   ⑰ buy / sell のゾーンを独立して保持。replace は同じ方向のゾーンだけを置き換える。
+//
+// v1 からの変更点 (v2)
+//   ① 同種ピボット連続時に極値を上書きし、本物のZigZag（高安交互）にする
+//   ② 同一足で ph / pl が同時発生した場合の処理順を定義（履歴破壊の防止）
+//   ③ retrace 発火時に base/dir をスナップショットとして固定
+//   ④ retrace の無効化条件（起点割れ / N本タイムアウト / 逆方向ピボット）
+//   ⑤ retrace 判定も確定足のみで実行（リペイント抑制）
+//   ⑥ アラートに entry / sl / tp / rr / 有効期限 を含め、執行ルールをPine側で確定
+//   ⑦ 上位足トレンド・ATR・セッションのフィルタ
+//   ⑨ waveDir（波の方向）と tradeDir（発注方向）を分離、価格は format.mintick 出力
+//
+// アラート設定は「Any alert() function call」を選択してください。
+// event の種類: zone / entry / cancel（＝発注に関わる）, zone_filtered（＝通知のみ、発注対象外）
+// 上位足判定のため、チャートは上位足（既定 3分 / ADX 5分 / 大局 15分）以下の時間足で使うこと。
+// ============================================================================
+
+//@version=5
+indicator("[kt] ZigZag Break Target v4 - New Bot Auth", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// ============================================================================
+// === 入力パラメータ ===
+// ============================================================================
+grpZZ = "1. ZigZag / 波"
+depth       = input.int(10,    "ZigZag Depth (left/right)", minval=1, group=grpZZ)
+minRangeAtr = input.float(2.0, "波の最小サイズ (× ATR, 0=無効)", minval=0, step=0.1, group=grpZZ, tooltip="波幅が ATR × この値 未満なら無視します（ノイズ波・スプレッド負けの除去）。")
+showZZ      = input.bool(true, "ZigZag ラインを描画", group=grpZZ)
+
+grpSig = "2. リトレース / ターゲット"
+retraceLo  = input.float(0.30, "Retrace Low",  step=0.01, group=grpSig)
+retraceHi  = input.float(0.70, "Retrace High", step=0.01, group=grpSig)
+targetLo   = input.float(1.30, "Target Low",   step=0.01, group=grpSig)
+targetHi   = input.float(1.80, "Target High",  step=0.01, group=grpSig)
+allowRearm = input.bool(false, "キャンセル後に同じ波で再アームを許可", group=grpSig)
+
+grpCancel = "3. リトレースの無効化 (④)"
+useCancelFull    = input.bool(true,  "起点割れでキャンセル", group=grpCancel)
+cancelLevel      = input.float(1.00, "  キャンセル戻し率 (1.00 = 100%)", step=0.01, minval=0.5, group=grpCancel)
+useCancelTimeout = input.bool(true,  "N本経過でタイムアウト", group=grpCancel)
+maxWaitBars      = input.int(60,     "  N本", minval=1, group=grpCancel)
+useCancelPivot   = input.bool(true,  "逆方向ピボット確定でキャンセル", group=grpCancel, tooltip="上昇波待ちのとき、baseHigh を超えられない高値ピボット（切り下げ高値）が確定したらキャンセル。押し目の安値ピボットでは発火しません。")
+
+grpExec = "4. 執行ルール (⑥)"
+entryMode      = input.string("touch", "エントリー方式", options=["touch", "confirm"], group=grpExec, tooltip="touch = ゾーンにタッチした瞬間 / confirm = ゾーン内で反転足（ピンバー・包み足）確定後")
+entryEdge      = input.string("mid",   "エントリー価格 (touch時)", options=["near", "mid", "far"], group=grpExec, tooltip="near = 先に触れる側のエッジ(Target Low) / mid = 中央 / far = 奥側(Target High)")
+slExt          = input.float(2.10, "SL 拡張率 (Target High の外側)", step=0.01, group=grpExec)
+tpExt          = input.float(1.00, "TP 拡張率 (1.00 = ブレイク起点)", step=0.01, group=grpExec)
+useCancelSL    = input.bool(true,  "SL先着でゾーンを失効", group=grpExec, tooltip="ON = エントリー前に SL 水準まで抜けたら失効（confirm モードのヒゲ貫通および touch モードの始値ギャップ貫通を遮断）。")
+useExpire      = input.bool(true,  "N本経過でゾーンを失効", group=grpExec, tooltip="OFF = 本数では失効させない。ON = 有効期限切れで古いゾーンを自動破棄します。")
+zoneValidBars  = input.int(45,     "  ゾーン有効期限 (bars)", minval=1, group=grpExec)
+useCancelStale = input.bool(true,  "深い戻しでゾーンを破棄", group=grpExec, tooltip="ブレイク後に波の中まで戻された場合、拡張ターゲットの前提が崩れたとみなして破棄します。")
+staleLevel     = input.float(0.70, "  破棄水準 (波の戻し率)", minval=0.0, maxval=0.99, step=0.01, group=grpExec, tooltip="起点からの比率。0.70 なら『波の70%地点まで戻ったら破棄』。ブレイク水準(1.00)より必ず下に置くこと。")
+minRR          = input.float(0.8,  "最小 RR (0=無効)", minval=0, step=0.1, group=grpExec, tooltip="RR がこの値未満のゾーン・エントリーを除外します。")
+pinWick        = input.float(0.6,  "confirm: ヒゲ比率しきい値", minval=0.3, maxval=0.95, step=0.05, group=grpExec)
+zoneQueue      = input.string("replace", "有効ゾーンがある間に新ゾーンが出たら", options=["skip", "replace"], group=grpExec, tooltip="skip = 新しいゾーンを無視（bot が1ポジション運用ならこちら）/ replace = 旧ゾーンを superseded で失効させて差し替え")
+
+grpFilter = "5. フィルタ (⑦)"
+htfMode    = input.string("counter", "上位足トレンドフィルタ", options=["off", "counter", "align", "align_strict"], group=grpFilter, tooltip="counter = 上位足トレンドがブレイク方向に揃っているときのみ許可（勢いのあるブレイクの行き過ぎを逆張り。中立は除外）。align = 発注方向が上位足トレンドと同じ／中立のときのみ許可。align_strict は中立も除外。")
+htfTf      = input.timeframe("3", "  上位足", group=grpFilter)
+htfLen     = input.int(20,   "  上位足 EMA 期間", minval=1, group=grpFilter)
+atrLen     = input.int(14,   "ATR 期間", minval=1, group=grpFilter)
+maxAtrPct  = input.float(0.0, "ATR/価格 の上限 (%, 0=無効)", minval=0, step=0.05, group=grpFilter)
+useSess    = input.bool(false, "取引セッションを限定", group=grpFilter)
+sessSpec   = input.session("0200-1630", "  許可セッション", group=grpFilter, tooltip="America/New_York 基準でロンドン開場〜NYクローズ前。useSess=ON 時に有効。")
+exSessOn   = input.bool(true,  "除外セッション（指標時間帯など）を使う", group=grpFilter, tooltip="NYロールオーバーなどスプレッド急拡大時間帯を除外します。")
+exSessSpec = input.session("1645-1815", "  除外セッション", group=grpFilter, tooltip="America/New_York 基準で NYクローズ前後15分＋アジアオープン直後15分。")
+tzIn       = input.string("America/New_York", "  タイムゾーン (空欄=取引所)", group=grpFilter, tooltip="America/New_York 指定で米国夏冬時間(DST)を自動追従します。")
+
+grpFAdx = "5b. フィルタ: 暴走トレンド回避"
+useAdxFilter   = input.bool(true,  "上位足 ADX 上限で暴走相場を除外", group=grpFAdx, tooltip="上位足の確定 ADX が上限を超えている強い一方通行トレンドでは逆張りゾーンを生成しません。")
+adxTf          = input.timeframe("5", "  ADX 参照足", group=grpFAdx)
+adxLen         = input.int(14,     "  ADX 期間", minval=2, group=grpFAdx)
+maxAdx         = input.float(32.0, "  ADX 上限", minval=5.0, step=1.0, group=grpFAdx)
+useMacroFilter = input.bool(false, "2段目上位足（大局）フィルタを使う", group=grpFAdx, tooltip="より長い時間足の EMA で大局トレンドを確認し、大局への正面逆張りを回避します。")
+macroTf        = input.timeframe("15", "  大局 参照足", group=grpFAdx)
+macroLen       = input.int(50,     "  大局 EMA 期間", minval=1, group=grpFAdx)
+macroMode      = input.string("avoid_against", "  大局判定モード", options=["avoid_against", "align_only"], group=grpFAdx, tooltip="avoid_against = 大局トレンドと逆方向の発注のみ禁止（中立は許可）/ align_only = 大局と同方向の発注のみ許可")
+
+grpFVol = "5c. フィルタ: ボラティリティ / 最小SL"
+useMinStop  = input.bool(true,  "最小SL距離ガードを使う", group=grpFVol, tooltip="SL距離が狭すぎてスプレッド・ノイズで狩られるゾーンを除外します。")
+minStopAtr  = input.float(1.0,  "  最小SL距離 (× ATR)", minval=0.0, step=0.1, group=grpFVol)
+minStopAbs  = input.float(1.5,  "  最小SL距離 (価格, 0=無効)", minval=0.0, step=0.1, group=grpFVol)
+useAtrSpike = input.bool(true,  "ATR急拡大スパイクを除外", group=grpFVol, tooltip="ATR が平常時（SMA）の指定倍率を超えている指標スパイク相場を除外します。")
+atrMaLen    = input.int(50,     "  ATR基準SMA期間", minval=5, group=grpFVol)
+maxAtrRatio = input.float(1.8,  "  ATR / SMA(ATR) 上限倍率", minval=1.0, step=0.1, group=grpFVol)
+
+grpFQual = "5d. フィルタ: ブレイク品質 / 過熱確認"
+useOvershootGuard = input.bool(true,   "ブレイク足の行き過ぎを除外", group=grpFQual, tooltip="ブレイク確定足が既に基準価格へ到達済み、または大陽線/大陰線スパイクの場合はゾーンを生成しません。")
+overshootRef      = input.string("entry", "  行き過ぎ判定基準", options=["entry", "zone_near", "zone_far"], group=grpFQual, tooltip="entry = 指値価格 / zone_near = ゾーン手前(Target Low) / zone_far = ゾーン奥(Target High)")
+maxBreakBodyAtr   = input.float(2.5,   "  ブレイク足実体の上限 (× ATR, 0=無効)", minval=0.0, step=0.1, group=grpFQual)
+useRsiFilter      = input.bool(false,  "エントリー時にRSI過熱を必須にする", group=grpFQual, tooltip="ON = 当足または1本前のRSIが買われ過ぎ/売られ過ぎに達しているときのみ entry を発火（未達なら待機継続）。")
+rsiLen            = input.int(14,      "  RSI 期間", minval=2, group=grpFQual)
+rsiOB             = input.float(68.0,  "  売り過熱しきい値 (RSI >=)", minval=50.0, maxval=95.0, step=1.0, group=grpFQual)
+rsiOS             = input.float(32.0,  "  買い過熱しきい値 (RSI <=)", minval=5.0,  maxval=50.0, step=1.0, group=grpFQual)
+
+grpFGuard = "5e. フィルタ: 再検証 / クールダウン"
+useEntryRecheck = input.bool(true,  "エントリー時にセッション/ボラを再検証", group=grpFGuard, tooltip="ON = entry 発火時にセッション外・ATR急拡大に該当していれば発注せず cancel を送信します。")
+cancelOnSessEnd = input.bool(false, "  セッション外突入で待機ゾーンを即失効", group=grpFGuard, tooltip="ON = タッチ前でもセッション外に入った確定足で待機ゾーンを session_blocked で即キャンセルします。")
+useCooldown     = input.bool(true,  "連発防止クールダウンを使う", group=grpFGuard, tooltip="直近のイベントから指定本数経過するまで新規ゾーン生成を抑制し、乱高下での往復ビンタを防ぎます。")
+cooldownBars    = input.int(15,     "  クールダウン期間 (bars)", minval=1, group=grpFGuard)
+cooldownEvent   = input.string("entry",    "  起算イベント", options=["entry", "zone"], group=grpFGuard, tooltip="entry = エントリー成立足から起算 / zone = ゾーン生成足から起算")
+cooldownScope   = input.string("same_dir", "  適用範囲", options=["same_dir", "all"], group=grpFGuard, tooltip="same_dir = 同方向のみ抑制 / all = buy・sell 両方向を抑制")
+
+grpAlert = "6. アラート"
+alertZone     = input.bool(true,  "ゾーン生成を通知", group=grpAlert)
+alertEntry    = input.bool(true,  "エントリー到達を通知", group=grpAlert)
+alertCancel   = input.bool(true,  "ゾーン失効を通知", group=grpAlert)
+alertFiltered = input.bool(false, "フィルタで除外したゾーンも通知 (event=zone_filtered)", group=grpAlert, tooltip="発注対象ではありません。bot 側は event が zone_filtered の payload を必ず読み捨ててください（ログ・分析用）。")
+alertVer      = input.string("2.0", "payload version", group=grpAlert)
+
+grpDraw = "7. 描画"
+boxBars      = input.int(30,  "Target Box Width (bars)", minval=1, group=grpDraw)
+maxKeep      = input.int(100, "Max kept objects", minval=10, group=grpDraw)
+showFiltered = input.bool(false, "フィルタで除外したゾーンも灰色で描画", group=grpDraw)
+showPanel    = input.bool(true,  "ステータスパネルを表示", group=grpDraw)
+
+// New bot専用copy: 元のzone計算とpayloadを維持し、送信時だけ認証envelope化。
+// tokenは入力欄へ本人が設定。ソースへ埋め込まない・共有/公開しない。
+boxbotToken = input.string("", "New bot webhook token (private)", group="New bot authentication")
+f_boxbot_envelope(string payload) =>
+    // URL-safe ASCIIのみ: quotes/backslashes/control文字がないのでJSON注入不可。
+    if str.length(str.match(boxbotToken, "^[A-Za-z0-9_-]{32,128}$")) != str.length(boxbotToken) or str.length(boxbotToken) < 32
+        runtime.error("New bot webhook token is missing or invalid")
+    '{"auth_token":"' + boxbotToken + '","payload":' + payload + '}'
+
+// ============================================================================
+// === 共通ヘルパー ===
+// ============================================================================
+// ⑨ 価格は必ず銘柄の最小刻み精度で出力する（bot 側の判定ズレ防止）
+f_p(float x) => na(x) ? "null" : str.tostring(x, format.mintick)
+f_i(float x) => na(x) ? "null" : str.tostring(x, "#")
+f_r(float x) => na(x) ? "null" : str.tostring(x, "#.###")
+
+// 失効ゾーンの表示。フィルタ除外の灰色（実線・薄枠）と混同しないよう、破線＋濃い枠にする。
+f_expire(box b) =>
+    box.set_bgcolor(b, color.new(color.gray, 92))
+    box.set_border_color(b, color.new(color.gray, 20))
+    box.set_border_style(b, line.style_dashed)
+
+f_row(table t, int row, string k, string v) =>
+    table.cell(t, 0, row, k, text_color=color.gray,  text_size=size.small, bgcolor=color.new(color.black, 80), text_halign=text.align_left)
+    table.cell(t, 1, row, v, text_color=color.white, text_size=size.small, bgcolor=color.new(color.black, 80), text_halign=text.align_right)
+
+f_adxPrev(int len) =>
+    [_, _, adxVal] = ta.dmi(len, len)
+    adxVal[1]
+
+// ============================================================================
+// === 環境指標・フィルタ計算（すべて確定値・非リペイント） ===
+// ============================================================================
+confirmed = barstate.isconfirmed
+
+// --- 設定整合性チェック ---
+levelsOk = retraceHi > retraceLo and targetHi > targetLo and slExt > targetHi and tpExt < targetLo and staleLevel < 1.0
+
+// --- ATR / ボラティリティ・最小SL距離 ---
+atr         = ta.atr(atrLen)
+atrOk       = maxAtrPct <= 0 or na(atr) or close <= 0 or (atr / close * 100.0) <= maxAtrPct
+atrBase     = ta.sma(atr, atrMaLen)
+atrRatio    = not na(atr) and not na(atrBase) and atrBase > 0 ? atr / atrBase : na
+atrSpikeOk  = not useAtrSpike or na(atrRatio) or atrRatio <= maxAtrRatio
+envVolOk    = atrOk and atrSpikeOk
+minStopDist = useMinStop ? math.max(na(atr) ? 0.0 : atr * minStopAtr, minStopAbs) : 0.0
+
+// --- 上位足トレンド（1段目）：確定済みの値だけを参照するので非リペイント ---
+htfOk = timeframe.in_seconds(htfTf) >= timeframe.in_seconds(timeframe.period)
+[htfClose, htfEma] = request.security(syminfo.tickerid, htfTf, [close[1], ta.ema(close, htfLen)[1]], lookahead=barmerge.lookahead_off)
+htfTrend = not htfOk or na(htfClose) or na(htfEma) ? 0 : htfClose > htfEma ? 1 : htfClose < htfEma ? -1 : 0
+
+// --- 上位足 ADX（暴走トレンド回避）：確定済み ADX[1] のみ参照 ---
+adxTfOk = timeframe.in_seconds(adxTf) >= timeframe.in_seconds(timeframe.period)
+htfAdx  = request.security(syminfo.tickerid, adxTf, f_adxPrev(adxLen), lookahead=barmerge.lookahead_off)
+adxOk   = not useAdxFilter or not adxTfOk or na(htfAdx) or htfAdx <= maxAdx
+
+// --- 2段目上位足（大局トレンドガード）：確定済みの値だけを参照 ---
+macroTfOk = timeframe.in_seconds(macroTf) >= timeframe.in_seconds(timeframe.period)
+[macroClose, macroEma] = request.security(syminfo.tickerid, macroTf, [close[1], ta.ema(close, macroLen)[1]], lookahead=barmerge.lookahead_off)
+macroTrend = not macroTfOk or na(macroClose) or na(macroEma) ? 0 : macroClose > macroEma ? 1 : macroClose < macroEma ? -1 : 0
+
+// --- RSI 過熱確認（エントリー時判定用） ---
+rsiVal    = ta.rsi(close, rsiLen)
+rsiSellOk = not useRsiFilter or na(rsiVal) or rsiVal >= rsiOB or (not na(rsiVal[1]) and rsiVal[1] >= rsiOB)
+rsiBuyOk  = not useRsiFilter or na(rsiVal) or rsiVal <= rsiOS or (not na(rsiVal[1]) and rsiVal[1] <= rsiOS)
+
+// --- セッション ---
+tzUse    = tzIn == "" ? syminfo.timezone : tzIn
+inSess   = not useSess or not na(time(timeframe.period, sessSpec, tzUse))
+inExSess = exSessOn and not na(time(timeframe.period, exSessSpec, tzUse))
+sessOk   = inSess and not inExSess
+
+// --- 反転足（confirm モード用） ---
+rngSz   = high - low
+upWick  = high - math.max(open, close)
+dnWick  = math.min(open, close) - low
+bearPin = rngSz > 0 and upWick >= pinWick * rngSz and close < open
+bullPin = rngSz > 0 and dnWick >= pinWick * rngSz and close > open
+bearEng = close < open and close[1] > open[1] and close <= open[1] and open >= close[1]
+bullEng = close > open and close[1] < open[1] and close >= open[1] and open <= close[1]
+bearRev = bearPin or bearEng
+bullRev = bullPin or bullEng
+
+// ============================================================================
+// === 保持用配列 / クリーンアップ ===
+// ============================================================================
+var line[]  retraceLines = array.new_line()
+var line[]  baseLines    = array.new_line()
+var line[]  zzLines      = array.new_line()
+var box[]   boxes        = array.new_box()
+var label[] signals      = array.new_label()
+
+f_cleanup() =>
+    while array.size(retraceLines) > maxKeep
+        line.delete(array.shift(retraceLines))
+    while array.size(baseLines) > maxKeep
+        line.delete(array.shift(baseLines))
+    while array.size(zzLines) > maxKeep
+        line.delete(array.shift(zzLines))
+    while array.size(boxes) > maxKeep
+        box.delete(array.shift(boxes))
+    while array.size(signals) > maxKeep
+        label.delete(array.shift(signals))
+
+// ============================================================================
+// === ZigZag コア（① 同種連続の上書き / ② 同一足同時発生の順序 / ㉓ 確定足更新） ===
+// ============================================================================
+// ta.pivothigh / ta.pivotlow はシリーズ整合性維持のため毎バー評価し、状態更新のみ確定足に限定する
+phRaw  = ta.pivothigh(high, depth, depth)
+plRaw  = ta.pivotlow(low,  depth, depth)
+pvtBar = bar_index - depth
+
+var string curType   = ""
+var float  curPrice  = na
+var int    curBar    = na
+var string prevType  = ""
+var float  prevPrice = na
+var int    prevBar   = na
+var int    waveId    = 0
+var line   zzLine    = na
+
+bool didShift  = false
+bool didUpdate = false
+
+if confirmed
+    // ② 同一足で ph / pl が両方出た場合は「直前ピボットと交互になる方」を先に処理する。
+    bothPvt  = not na(phRaw) and not na(plRaw)
+    lowFirst = bothPvt and curType == "high"
+
+    string s1Type  = ""
+    float  s1Price = na
+    string s2Type  = ""
+    float  s2Price = na
+
+    if bothPvt
+        s1Type  := lowFirst ? "low"  : "high"
+        s1Price := lowFirst ? plRaw  : phRaw
+        s2Type  := lowFirst ? "high" : "low"
+        s2Price := lowFirst ? phRaw  : plRaw
+    else if not na(phRaw)
+        s1Type  := "high"
+        s1Price := phRaw
+    else if not na(plRaw)
+        s1Type  := "low"
+        s1Price := plRaw
+
+    // --- スロット1 ---
+    if s1Type != ""
+        if s1Type == curType
+            // ① 同種連続：より高い高値 / より安い安値なら極値を上書き（prev はシフトしない）
+            if (s1Type == "high" and s1Price > curPrice) or (s1Type == "low" and s1Price < curPrice)
+                curPrice  := s1Price
+                curBar    := pvtBar
+                waveId    += 1
+                didUpdate := true
+        else
+            prevType  := curType
+            prevPrice := curPrice
+            prevBar   := curBar
+            curType   := s1Type
+            curPrice  := s1Price
+            curBar    := pvtBar
+            waveId    += 1
+            didShift  := true
+
+    // --- スロット2（同一足で両方出たときのみ） ---
+    if s2Type != ""
+        if s2Type == curType
+            if (s2Type == "high" and s2Price > curPrice) or (s2Type == "low" and s2Price < curPrice)
+                curPrice  := s2Price
+                curBar    := pvtBar
+                waveId    += 1
+                didUpdate := true
+        else
+            prevType  := curType
+            prevPrice := curPrice
+            prevBar   := curBar
+            curType   := s2Type
+            curPrice  := s2Price
+            curBar    := pvtBar
+            waveId    += 1
+            didShift  := true
+
+    // --- ZigZag ライン描画（① の動作確認用） ---
+    if showZZ and didShift and not na(prevBar) and not na(prevPrice)
+        zzLine := line.new(prevBar, prevPrice, curBar, curPrice, xloc=xloc.bar_index, color=color.new(color.gray, 30), width=1)
+        array.push(zzLines, zzLine)
+    else if showZZ and didUpdate and not na(zzLine)
+        line.set_xy2(zzLine, curBar, curPrice)
+
+// --- 現在の波 ---
+waveDir     = prevType == "low" and curType == "high" ? "up" : prevType == "high" and curType == "low" ? "down" : ""
+waveHigh    = waveDir == "up" ? curPrice : waveDir == "down" ? prevPrice : na
+waveLow     = waveDir == "up" ? prevPrice : waveDir == "down" ? curPrice : na
+waveHighBar = waveDir == "up" ? curBar   : waveDir == "down" ? prevBar  : na
+waveLowBar  = waveDir == "up" ? prevBar  : waveDir == "down" ? curBar   : na
+waveRange   = waveHigh - waveLow
+
+// ============================================================================
+// === リトレース判定（③ スナップショット / ⑤ 確定足のみ） ===
+// ============================================================================
+var bool   armed           = false
+var string sigDir          = ""     // 波の方向 "up" / "down"（⑨ 発注方向とは別物）
+var float  sigHigh         = na
+var float  sigLow          = na
+var float  sigRange        = na
+var int    sigHighBar      = na
+var int    sigLowBar       = na
+var int    sigArmBar       = na
+var int    lastArmedWaveId = -1
+
+rangeOk = waveDir != "" and not na(waveRange) and waveRange > 0 and (minRangeAtr <= 0 or na(atr) or waveRange >= atr * minRangeAtr)
+rNow    = waveDir == "up" and not na(waveRange) and waveRange > 0 ? (waveHigh - close) / waveRange : waveDir == "down" and not na(waveRange) and waveRange > 0 ? (close - waveLow) / waveRange : na
+
+// ⑤ 未確定足の close では判定しない
+if confirmed and not armed and rangeOk and (allowRearm or waveId != lastArmedWaveId)
+    if not na(rNow) and rNow >= retraceLo and rNow <= retraceHi
+        // ③ ここで base を固定する。以降 prev/cur が動いても、このスナップショットは変えない。
+        armed           := true
+        sigDir          := waveDir
+        sigHigh         := waveHigh
+        sigLow          := waveLow
+        sigRange        := waveRange
+        sigHighBar      := waveHighBar
+        sigLowBar       := waveLowBar
+        sigArmBar       := bar_index
+        lastArmedWaveId := waveId
+
+        anchorBar = sigDir == "up" ? sigLowBar : sigHighBar
+        lvl1 = sigDir == "up" ? sigHigh - sigRange * retraceLo : sigLow + sigRange * retraceLo
+        lvl2 = sigDir == "up" ? sigHigh - sigRange * retraceHi : sigLow + sigRange * retraceHi
+        col  = sigDir == "up" ? color.blue : color.orange
+        l1 = line.new(anchorBar, lvl1, bar_index + boxBars, lvl1, xloc=xloc.bar_index, color=color.new(col, 0), width=1)
+        l2 = line.new(anchorBar, lvl2, bar_index + boxBars, lvl2, xloc=xloc.bar_index, color=color.new(col, 0), width=1)
+        array.push(retraceLines, l1)
+        array.push(retraceLines, l2)
+
+// ============================================================================
+// === ゾーン状態 / クールダウン管理 ===
+// ============================================================================
+// ⑰ buy / sell で独立したスロットを持つ。置き換え（replace）は同じ方向のゾーン同士でのみ起きる。
+type Zone
+    bool   active   = false
+    string tradeDir = ""      // ⑨ 発注方向 "buy" / "sell"
+    string waveDir  = ""      // ⑨ 波の方向 "up" / "down"
+    float  lo
+    float  hi
+    float  entry
+    float  sl
+    float  tp
+    float  stale
+    float  rr
+    int    startBar
+    int    expBar
+    bool   touched  = false
+    int    id       = 0
+    box    bx
+
+var Zone zBuy  = Zone.new(tradeDir="buy")
+var Zone zSell = Zone.new(tradeDir="sell")
+var int  zSeq  = 0
+
+var int lastBuyEventBar  = na
+var int lastSellEventBar = na
+var int lastAnyEventBar  = na
+
+// キャンセル送信＋箱失効の共通ヘルパー
+f_cancelZone(Zone z, string reason) =>
+    msg = '{"ver":"' + alertVer + '","event":"cancel","id":"' + str.tostring(z.id) + '","symbol":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","time":' + f_i(time_close) + ',"trade_dir":"' + z.tradeDir + '","reason":"' + reason + '"}'
+    if alertCancel
+        alert(f_boxbot_envelope(msg), alert.freq_once_per_bar_close)
+    if not na(z.bx)
+        f_expire(z.bx)
+    z.active := false
+
+// ============================================================================
+// === ブレイク判定 / ④ キャンセル判定 ===
+// ============================================================================
+bool   brokeUp      = false
+bool   brokeDn      = false
+string cancelReason = ""
+
+if armed and confirmed
+    rCur = not na(sigRange) and sigRange > 0 ? (sigDir == "up" ? (sigHigh - close) / sigRange : (close - sigLow) / sigRange) : na
+
+    brokeUp := sigDir == "up"   and close > sigHigh
+    brokeDn := sigDir == "down" and close < sigLow
+
+    if not brokeUp and not brokeDn
+        // ④-1 起点割れ（cancelLevel 以上戻した）
+        if useCancelFull and not na(rCur) and rCur >= cancelLevel
+            cancelReason := "full_retrace"
+        // ④-2 N本経過でタイムアウト
+        else if useCancelTimeout and (bar_index - sigArmBar) >= maxWaitBars
+            cancelReason := "timeout"
+        // ④-3 逆方向ピボット確定（ブレイクできない切り下げ高値 / 切り上げ安値）
+        else if useCancelPivot and sigDir == "up" and not na(phRaw) and pvtBar > sigHighBar and phRaw < sigHigh
+            cancelReason := "lower_high"
+        else if useCancelPivot and sigDir == "down" and not na(plRaw) and pvtBar > sigLowBar and plRaw > sigLow
+            cancelReason := "higher_low"
+
+    if cancelReason != ""
+        armed  := false
+        sigDir := ""
+
+// --- ブレイク成立 → ターゲットゾーン生成 ---
+if brokeUp or brokeDn
+    waveDirS  = brokeUp ? "up" : "down"
+    tradeDirS = brokeUp ? "sell" : "buy"      // ⑨ 逆張りなので波と逆方向に発注する
+
+    zoneA = brokeUp ? sigLow + sigRange * targetLo : sigHigh - sigRange * targetLo  // 手前側 (Target Low)
+    zoneB = brokeUp ? sigLow + sigRange * targetHi : sigHigh - sigRange * targetHi  // 奥側   (Target High)
+    zl    = math.min(zoneA, zoneB)
+    zh    = math.max(zoneA, zoneB)
+    sl    = brokeUp ? sigLow + sigRange * slExt : sigHigh - sigRange * slExt
+    tp    = brokeUp ? sigLow + sigRange * tpExt : sigHigh - sigRange * tpExt
+    st    = brokeUp ? sigLow + sigRange * staleLevel : sigHigh - sigRange * staleLevel
+    en    = entryEdge == "near" ? zoneA : entryEdge == "far" ? zoneB : (zoneA + zoneB) / 2.0
+    rr    = math.abs(sl - en) > 0 ? math.abs(en - tp) / math.abs(sl - en) : na
+    zCur  = tradeDirS == "buy" ? zBuy : zSell  // ⑰ 同じ発注方向のスロットだけを見る
+
+    // ⑦ / ⑲〜㉒ フィルタ評価（評価順は zone_filtered.reason と完全一致させる）
+    // ⑩ counter：発注方向と逆（＝ブレイク方向）に上位足が傾いているときだけ通す。
+    trendOk       = htfMode == "off" ? true : htfMode == "counter" ? (tradeDirS == "sell" ? htfTrend > 0 : htfTrend < 0) : tradeDirS == "sell" ? (htfMode == "align" ? htfTrend <= 0 : htfTrend < 0) : (htfMode == "align" ? htfTrend >= 0 : htfTrend > 0)
+    macroOk       = not useMacroFilter or not macroTfOk ? true : macroMode == "avoid_against" ? (tradeDirS == "sell" ? macroTrend <= 0 : macroTrend >= 0) : (tradeDirS == "sell" ? macroTrend < 0 : macroTrend > 0)
+    minStopOk     = not useMinStop or math.abs(en - sl) >= minStopDist
+    refPx         = overshootRef == "zone_near" ? zoneA : overshootRef == "zone_far" ? zoneB : en
+    priceOvershot = brokeUp ? close >= refPx : close <= refPx
+    bodyTooBig    = maxBreakBodyAtr > 0 and not na(atr) and atr > 0 and math.abs(close - open) > atr * maxBreakBodyAtr
+    overshootOk   = not useOvershootGuard or (not priceOvershot and not bodyTooBig)
+    rrOk          = minRR <= 0 or (not na(rr) and rr >= minRR)
+    cdRefBar      = cooldownScope == "all" ? lastAnyEventBar : (tradeDirS == "buy" ? lastBuyEventBar : lastSellEventBar)
+    cooldownOk    = not useCooldown or na(cdRefBar) or (bar_index - cdRefBar) >= cooldownBars
+    slotOk        = zoneQueue == "replace" or not zCur.active
+
+    passed = levelsOk and sessOk and trendOk and adxOk and macroOk and atrOk and atrSpikeOk and minStopOk and overshootOk and rrOk and cooldownOk and slotOk
+
+    bg = not passed ? color.new(color.gray, 88) : brokeUp ? color.new(color.red, 80) : color.new(color.aqua, 80)
+    bc = not passed ? color.new(color.gray, 55) : brokeUp ? color.new(color.red, 40) : color.new(color.aqua, 40)
+
+    if passed or showFiltered
+        b = box.new(left=bar_index, top=zh, right=bar_index + boxBars, bottom=zl, bgcolor=bg, border_color=bc)
+        array.push(boxes, b)
+        bl = line.new(sigLowBar, sigLow, sigHighBar, sigHigh, xloc=xloc.bar_index, color=brokeUp ? color.new(color.red, 0) : color.new(color.blue, 0), width=2)
+        array.push(baseLines, bl)
+        txt = (passed ? "" : "FILTERED ") + str.upper(tradeDirS) + " " + str.tostring(targetLo * 100, "#") + "-" + str.tostring(targetHi * 100, "#") + "%\nRR " + f_r(rr)
+        lb = label.new(bar_index, brokeUp ? zh : zl, txt, style=brokeUp ? label.style_label_down : label.style_label_up, color=passed ? (brokeUp ? color.new(color.red, 20) : color.new(color.blue, 20)) : color.new(color.gray, 45), textcolor=color.white, size=size.small)
+        array.push(signals, lb)
+        if passed
+            // replace モード：箱を差し替える前に同方向の旧ゾーンの箱を失効表示へ落とす。
+            // （差し替え後だと superseded の cancel が飛んでも旧箱の色が変わらない）
+            if zCur.active and not na(zCur.bx)
+                f_expire(zCur.bx)
+            zCur.bx := b
+
+    if passed
+        // replace モード：同じ発注方向の古いゾーンだけを superseded として失効させる（逆方向のゾーンは残す）
+        if zCur.active
+            msgSup = '{"ver":"' + alertVer + '","event":"cancel","id":"' + str.tostring(zCur.id) + '","symbol":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","time":' + f_i(time_close) + ',"trade_dir":"' + zCur.tradeDir + '","reason":"superseded"}'
+            if alertCancel
+                alert(f_boxbot_envelope(msgSup), alert.freq_once_per_bar_close)
+
+        zSeq += 1
+        zCur.active   := true
+        zCur.waveDir  := waveDirS
+        zCur.lo       := zl
+        zCur.hi       := zh
+        zCur.entry    := en
+        zCur.sl       := sl
+        zCur.tp       := tp
+        zCur.stale    := st
+        zCur.rr       := rr
+        zCur.startBar := bar_index
+        zCur.expBar   := bar_index + zoneValidBars
+        zCur.touched  := false
+        zCur.id       := zSeq
+
+        if cooldownEvent == "zone"
+            if tradeDirS == "buy"
+                lastBuyEventBar := bar_index
+            else
+                lastSellEventBar := bar_index
+            lastAnyEventBar := bar_index
+
+        // ⑥ bot 側が自前で決めなくて済むよう、執行に必要な情報をすべて載せる
+        tfMs = timeframe.in_seconds(timeframe.period) * 1000
+        msg = '{"ver":"' + alertVer + '","event":"zone","id":"' + str.tostring(zCur.id) + '","symbol":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","time":' + f_i(time_close) + ',"wave_dir":"' + zCur.waveDir + '","trade_dir":"' + zCur.tradeDir + '","entry_mode":"' + entryMode + '","zone_min":' + f_p(zCur.lo) + ',"zone_max":' + f_p(zCur.hi) + ',"entry":' + f_p(zCur.entry) + ',"sl":' + f_p(zCur.sl) + ',"tp":' + f_p(zCur.tp) + ',"stale":' + (useCancelStale ? f_p(zCur.stale) : "null") + ',"rr":' + f_r(zCur.rr) + ',"base_high":' + f_p(sigHigh) + ',"base_low":' + f_p(sigLow) + ',"range":' + f_p(sigRange) + ',"atr":' + f_p(atr) + ',"htf_trend":' + str.tostring(htfTrend) + ',"valid_bars":' + (useExpire ? str.tostring(zoneValidBars) : "null") + ',"valid_until":' + (useExpire ? f_i(time_close + zoneValidBars * tfMs) : "null") + '}'
+        if alertZone
+            alert(f_boxbot_envelope(msg), alert.freq_once_per_bar_close)
+
+    // ⑦' 除外ゾーンの通知（発注対象外）。ゾーン状態を一切更新しないので id は出さない。
+    //     reason は passed の評価順に合わせた最初の不成立要因を返す。
+    if not passed and alertFiltered
+        reasonF = not levelsOk ? "levels" : not sessOk ? "session" : not trendOk ? "trend" : not adxOk ? "adx" : not macroOk ? "macro_trend" : not atrOk ? "atr" : not atrSpikeOk ? "atr_spike" : not minStopOk ? "min_stop" : not overshootOk ? "overshoot" : not rrOk ? "rr" : not cooldownOk ? "cooldown" : "slot"
+        msgF = '{"ver":"' + alertVer + '","event":"zone_filtered","id":null,"symbol":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","time":' + f_i(time_close) + ',"wave_dir":"' + waveDirS + '","trade_dir":"' + tradeDirS + '","reason":"' + reasonF + '","zone_min":' + f_p(zl) + ',"zone_max":' + f_p(zh) + ',"entry":' + f_p(en) + ',"sl":' + f_p(sl) + ',"tp":' + f_p(tp) + ',"rr":' + f_r(rr) + ',"base_high":' + f_p(sigHigh) + ',"base_low":' + f_p(sigLow) + ',"range":' + f_p(sigRange) + ',"atr":' + f_p(atr) + ',"htf_trend":' + str.tostring(htfTrend) + '}'
+        alert(f_boxbot_envelope(msgF), alert.freq_once_per_bar_close)
+
+    armed  := false
+    sigDir := ""
+
+// ============================================================================
+// === ゾーンのライフサイクル（タッチ / 反転確認 / 再検証 / 失効） ===
+// ============================================================================
+// ⑰ buy / sell の各スロットに同じ処理を独立して適用する。戻り値は当足で entry が発火したか。
+f_lifecycle(Zone z) =>
+    bool didFire = false
+
+    // 本数で失効させない場合も箱の中でタッチが見えるよう、生きているゾーンの箱を現在足まで伸ばす
+    if z.active and not na(z.bx) and box.get_right(z.bx) < bar_index
+        box.set_right(z.bx, bar_index)
+
+    if z.active and confirmed and bar_index > z.startBar
+        isSell   = z.tradeDir == "sell"
+        reached  = isSell ? high >= z.lo    : low  <= z.hi     // ゾーン手前エッジに到達
+        hitEntry = isSell ? high >= z.entry : low  <= z.entry  // 指値価格に到達
+        blown    = useCancelSL and (isSell ? high >= z.sl : low <= z.sl)   // ゾーンを突き抜けて SL 到達
+        gapBlown = useCancelSL and (isSell ? open >= z.sl : open <= z.sl)  // 始値ギャップで既に SL 超過
+        // ブレイクを打ち消す深い戻し。ブレイク水準(1.00)そのものではなく staleLevel を使う。
+        stale    = useCancelStale and (isSell ? low <= z.stale : high >= z.stale)
+        expired  = useExpire and bar_index >= z.expBar
+        rsiOk    = isSell ? rsiSellOk : rsiBuyOk
+
+        // 1. 到達フラグ更新
+        if reached
+            z.touched := true
+
+        // 2. セッション外突入時の即失効
+        if cancelOnSessEnd and not sessOk
+            f_cancelZone(z, "session_blocked")
+        // 3. SL 先着チェック（confirm のヒゲ貫通 / touch の始値ギャップ貫通をエントリーより優先）
+        else if (entryMode == "confirm" and blown) or (entryMode == "touch" and gapBlown)
+            f_cancelZone(z, "sl_before_entry")
+        else
+            // 4. エントリー候補判定
+            bool  fire   = false
+            float fPrice = na
+            if entryMode == "touch" and hitEntry and rsiOk
+                fire   := true
+                fPrice := z.entry
+            else if entryMode == "confirm" and z.touched
+                zw = z.hi - z.lo
+                inside = isSell ? (close <= z.hi and close >= z.lo - zw) : (close >= z.lo and close <= z.hi + zw)
+                if inside and (isSell ? bearRev : bullRev) and rsiOk
+                    fire   := true
+                    fPrice := close
+
+            // エントリー価格の健全性と実測 RR を検証
+            float rrActual = na
+            if fire
+                priceValid = isSell ? (fPrice > z.tp and fPrice < z.sl) : (fPrice < z.tp and fPrice > z.sl)
+                slDist     = math.abs(z.sl - fPrice)
+                rrActual  := priceValid and slDist > 0 ? math.abs(fPrice - z.tp) / slDist : na
+                rrEntryOk  = minRR <= 0 or (not na(rrActual) and rrActual >= minRR)
+                if not (priceValid and rrEntryOk)
+                    fire := false
+
+            // 5. fire 成立時の環境再検証 → 通過なら entry 発火
+            if fire
+                if useEntryRecheck and not sessOk
+                    f_cancelZone(z, "session_blocked")
+                else if useEntryRecheck and not envVolOk
+                    f_cancelZone(z, "volatility_spike")
+                else
+                    msg = '{"ver":"' + alertVer + '","event":"entry","id":"' + str.tostring(z.id) + '","symbol":"' + syminfo.ticker + '","tf":"' + timeframe.period + '","time":' + f_i(time_close) + ',"trade_dir":"' + z.tradeDir + '","entry":' + f_p(fPrice) + ',"sl":' + f_p(z.sl) + ',"tp":' + f_p(z.tp) + ',"rr":' + f_r(rrActual) + ',"zone_min":' + f_p(z.lo) + ',"zone_max":' + f_p(z.hi) + '}'
+                    if alertEntry
+                        alert(f_boxbot_envelope(msg), alert.freq_once_per_bar_close)
+                    lb = label.new(bar_index, fPrice, (isSell ? "SELL" : "BUY") + " @" + f_p(fPrice), style=isSell ? label.style_label_down : label.style_label_up, color=isSell ? color.new(color.red, 0) : color.new(color.green, 0), textcolor=color.white, size=size.small)
+                    array.push(signals, lb)
+                    if not na(z.bx)
+                        box.set_border_color(z.bx, color.new(color.yellow, 0))
+                    z.active := false
+                    didFire  := true
+            // 6. fire 不成立時の失効判定
+            else if blown or stale or expired
+                reason = blown ? "sl_before_entry" : stale ? "stale" : "expired"
+                f_cancelZone(z, reason)
+
+    didFire
+
+buyFired  = f_lifecycle(zBuy)
+sellFired = f_lifecycle(zSell)
+
+// クールダウン起算（Pine v5 制約によりグローバル var はトップレベルで更新）
+if cooldownEvent == "entry"
+    if buyFired
+        lastBuyEventBar := bar_index
+        lastAnyEventBar := bar_index
+    if sellFired
+        lastSellEventBar := bar_index
+        lastAnyEventBar  := bar_index
+
+// ============================================================================
+// === ステータスパネル ===
+// ============================================================================
+f_zoneTxt(Zone z) =>
+    z.active ? f_p(z.lo) + "-" + f_p(z.hi) + (useExpire ? " (" + str.tostring(z.expBar - bar_index) + "b)" : "") : "-"
+
+var table pnl = table.new(position.top_right, 2, 14, border_width=1, frame_width=1, frame_color=color.new(color.gray, 50))
+if showPanel and barstate.islast
+    adxTxt = not useAdxFilter ? "off" : not adxTfOk ? "n/a (tf)" : na(htfAdx) ? "-" : str.tostring(htfAdx, "0.0") + (htfAdx <= maxAdx ? " (ok)" : " (HIGH)")
+    macroTxt = not useMacroFilter ? "off" : not macroTfOk ? "n/a (tf)" : macroTrend > 0 ? "up" : macroTrend < 0 ? "down" : "flat"
+    atrRatioTxt = not useAtrSpike ? "off" : na(atrRatio) ? "-" : str.tostring(atrRatio, "0.00") + "x" + (atrRatio <= maxAtrRatio ? " (ok)" : " (SPIKE)")
+    rsiTxt = not useRsiFilter ? "off" : na(rsiVal) ? "-" : str.tostring(rsiVal, "0.0")
+
+    string cdTxt = "off"
+    if useCooldown
+        if cooldownScope == "all"
+            cdRemAll = na(lastAnyEventBar) ? 0 : math.max(0, cooldownBars - (bar_index - lastAnyEventBar))
+            cdTxt := cdRemAll > 0 ? "wait " + str.tostring(cdRemAll) + "b" : "ok"
+        else
+            cdRemB = na(lastBuyEventBar) ? 0 : math.max(0, cooldownBars - (bar_index - lastBuyEventBar))
+            cdRemS = na(lastSellEventBar) ? 0 : math.max(0, cooldownBars - (bar_index - lastSellEventBar))
+            cdTxt := "B:" + (cdRemB > 0 ? str.tostring(cdRemB) + "b" : "ok") + " / S:" + (cdRemS > 0 ? str.tostring(cdRemS) + "b" : "ok")
+
+    f_row(pnl, 0,  "wave_dir",      waveDir == "" ? "-" : waveDir)
+    f_row(pnl, 1,  "base",          na(waveLow) ? "-" : f_p(waveLow) + " / " + f_p(waveHigh))
+    f_row(pnl, 2,  "retrace",       f_r(rNow))
+    f_row(pnl, 3,  "armed",         armed ? sigDir : "no")
+    f_row(pnl, 4,  "wait bars",     armed ? str.tostring(bar_index - sigArmBar) : "-")
+    f_row(pnl, 5,  "buy zone",      f_zoneTxt(zBuy))
+    f_row(pnl, 6,  "sell zone",     f_zoneTxt(zSell))
+    f_row(pnl, 7,  "htf trend",     not htfOk ? "n/a (htf < tf)" : htfTrend > 0 ? "up" : htfTrend < 0 ? "down" : "flat")
+    f_row(pnl, 8,  "htf adx",       adxTxt)
+    f_row(pnl, 9,  "macro trend",   macroTxt)
+    f_row(pnl, 10, "atr ratio",     atrRatioTxt)
+    f_row(pnl, 11, "rsi",           rsiTxt)
+    f_row(pnl, 12, "cooldown",      cdTxt)
+    f_row(pnl, 13, "session / cfg", not levelsOk ? "INVALID CFG" : sessOk ? "ok" : "blocked")
+
+f_cleanup()
