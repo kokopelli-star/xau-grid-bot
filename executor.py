@@ -3,6 +3,9 @@ import numpy as np
 import time
 from functools import wraps
 from terminal_binding import BindingError
+from bot_logging import get_logger
+
+logger = get_logger("executor")
 
 
 def guarded(method):
@@ -13,6 +16,13 @@ def guarded(method):
             return method(self, *args, **kwargs)
         except Exception:
             if self.binding is not None: self.binding.stop()
+            if not getattr(self, "_stop_notified", False):
+                self._stop_notified = True
+                self.send_discord_message(
+                    f"🚨 **[{self.symbol}] ボット異常停止（ガード作動）**\n"
+                    f"処理 `{method.__name__}` 中にエラーまたは端末/注文異常を検知し、追加発注を停止しました。\n"
+                    f"MT5の端末・口座・未確定注文・ポジションを手動で確認してください。"
+                )
             raise BindingError("売買処理停止。端末・口座と未確定注文を本人が確認してください。") from None
     return call
 
@@ -29,6 +39,7 @@ class GridManager:
         self.half_close_done = False
         self.zone_entered = False
         self.last_m1_time = None
+        self._stop_notified = False
 
     def check_terminal(self):
         if self.binding is None:
@@ -87,7 +98,7 @@ class GridManager:
 
         webhook_url = os.environ.get("DISCORD_WEBHOOK_URL")
         if not webhook_url:
-            print("[Warning] DISCORD_WEBHOOK_URL が設定されていないため、Discord通知をスキップします。")
+            logger.warning("DISCORD_WEBHOOK_URL が設定されていないため、Discord通知をスキップします。")
             return
 
         payload = {"content": text}
@@ -102,26 +113,29 @@ class GridManager:
             method="POST"
         )
         try:
-            with urllib.request.urlopen(req) as res:
+            with urllib.request.urlopen(req, timeout=5) as res:
                 pass
         except Exception as e:
-            print(f"[Error] Discord通知の送信に失敗しました: {e}")
+            logger.error(f"Discord通知の送信に失敗しました: {e}")
 
     @guarded
-    def place_grid_orders(self):
+    def place_grid_orders(self, min_p=None, max_p=None, direction=None):
         # ゾーン内に5つの指値を配置 (現在価格との位置関係に応じてLIMIT/STOPを動的に切り替え)
-        min_p = self.state.min_price
-        max_p = self.state.max_price
+        if min_p is None or max_p is None or direction is None:
+            s_min, s_max, s_dir, _, _ = self.state.snapshot()
+            min_p = s_min if min_p is None else min_p
+            max_p = s_max if max_p is None else max_p
+            direction = s_dir if direction is None else direction
         steps = [min_p + (max_p - min_p) * i / 4 for i in range(5)]
 
         tick = mt5.symbol_info_tick(self.symbol)
         if tick is None:
-            err_msg = f"❌ [Error] ティック情報の取得に失敗したため、グリッド注文を配置できませんでした"
-            print(err_msg)
+            err_msg = "❌ [Error] ティック情報の取得に失敗したため、グリッド注文を配置できませんでした"
+            logger.error(err_msg)
             self.send_discord_message(f"🔔 **{self.symbol} グリッド注文結果**\n{err_msg}")
             return
 
-        is_buy = (self.state.direction == "buy")
+        is_buy = (direction == "buy")
         direction_str = "買い (BUY)" if is_buy else "売り (SELL)"
 
         success_count = 0
@@ -155,11 +169,11 @@ class GridManager:
             result = self.send(request)
             if result is None:
                 err_msg = f"注文送信失敗 (結果が返されませんでした): 価格 {price_r} ({order_type_str})"
-                print(err_msg)
+                logger.error(err_msg)
                 details.append(f"❌ 価格 {price_r} ({order_type_str}): 失敗 (No Response)")
             elif result.retcode != mt5.TRADE_RETCODE_DONE:
                 err_msg = f"注文送信失敗: 価格 {price_r} ({order_type_str}), retcode={result.retcode}"
-                print(err_msg)
+                logger.error(err_msg)
                 details.append(f"❌ 価格 {price_r} ({order_type_str}): 失敗 (retcode={result.retcode})")
             else:
                 success_count += 1
@@ -169,8 +183,8 @@ class GridManager:
             summary = f"グリッド注文配置完了 ({direction_str}): {min_p} - {max_p}"
         else:
             summary = f"グリッド注文配置完了（一部または全て失敗）: 成功 {success_count}/{len(steps)} ({direction_str}): {min_p} - {max_p}"
-        
-        print(summary)
+
+        logger.info(summary)
 
         # Discord通知メッセージ構築
         discord_text = (
@@ -197,7 +211,7 @@ class GridManager:
             for pos in positions:
                 tick = mt5.symbol_info_tick(self.symbol)
                 if tick is None:
-                    print(f"ティック情報の取得に失敗したため、ポジション {pos.ticket} をクローズできません")
+                    logger.warning(f"ティック情報の取得に失敗したため、ポジション {pos.ticket} をクローズできません")
                     continue
                 close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
                 price = tick.bid if close_type == mt5.ORDER_TYPE_SELL else tick.ask
@@ -216,15 +230,15 @@ class GridManager:
                 }
                 result = self.send(request)
                 if result.retcode != mt5.TRADE_RETCODE_DONE:
-                    print(f"ポジションクローズ失敗: ticket={pos.ticket}, retcode={result.retcode}")
-        
+                    logger.error(f"ポジションクローズ失敗: ticket={pos.ticket}, retcode={result.retcode}")
+
         # 決済完了を同期的に待機する（最大5秒）
-        print("ポジションの完全決済を待機中...")
+        logger.info("ポジションの完全決済を待機中...")
         start_time = time.time()
         while time.time() - start_time < 5.0:
             remaining_positions = mt5.positions_get(symbol=self.symbol)
             if not remaining_positions:
-                print("すべてのポジションの決済完了を確認しました。")
+                logger.info("すべてのポジションの決済完了を確認しました。")
                 break
             time.sleep(0.1)
         else:
@@ -237,10 +251,10 @@ class GridManager:
                     f"一部のポジションが正常にクローズされませんでした。手動で確認してください。\n"
                     f"・残存チケット: {', '.join(tickets)}"
                 )
-                print(f"[Error] {err_msg}")
+                logger.error(err_msg)
                 self.send_discord_message(err_msg)
 
-        print("全ポジション・注文のクリア処理が完了しました")
+        logger.info("全ポジション・注文のクリア処理が完了しました")
 
     @guarded
     def handle_breakout_exit(self, is_buy):
@@ -249,12 +263,12 @@ class GridManager:
         if orders:
             for order in orders:
                 self.send({"action": mt5.TRADE_ACTION_REMOVE, "order": order.ticket})
-            print("未約定の指値注文をすべてキャンセルしました")
+            logger.info("未約定の指値注文をすべてキャンセルしました")
 
         # 2. ポジション取得
         positions = mt5.positions_get(symbol=self.symbol)
         if not positions:
-            print("ポジションがありません。指値のキャンセルのみ完了しました。")
+            logger.info("ポジションがありません。指値のキャンセルのみ完了しました。")
             return
 
         # 3. 最も建値の良いポジションを特定（買いは最低価格、売りは最高価格）
@@ -262,16 +276,18 @@ class GridManager:
             best_pos = min(positions, key=lambda p: p.price_open)
         else:
             best_pos = max(positions, key=lambda p: p.price_open)
-        print(f"最良建値ポジションを特定 ({'買い' if is_buy else '売り'}): ticket={best_pos.ticket}, price_open={best_pos.price_open}")
+        direction_str = "買い" if is_buy else "売り"
+        logger.info(f"最良建値ポジションを特定 ({direction_str}): ticket={best_pos.ticket}, price_open={best_pos.price_open}")
 
         # 4. 最良ポジション以外（建値の悪いもの）を全決済
+        closed_tickets = []
         for pos in positions:
             if pos.ticket == best_pos.ticket:
                 continue
 
             tick = mt5.symbol_info_tick(self.symbol)
             if tick is None:
-                print(f"ティック情報の取得に失敗したため、ポジション {pos.ticket} をクローズできません")
+                logger.warning(f"ティック情報の取得に失敗したため、ポジション {pos.ticket} をクローズできません")
                 continue
             close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
             price = tick.bid if close_type == mt5.ORDER_TYPE_SELL else tick.ask
@@ -290,27 +306,28 @@ class GridManager:
             }
             result = self.send(request)
             if result.retcode == mt5.TRADE_RETCODE_DONE:
-                print(f"建値の悪いポジションをクローズしました: ticket={pos.ticket}, price_open={pos.price_open}")
+                closed_tickets.append(str(pos.ticket))
+                logger.info(f"建値の悪いポジションをクローズしました: ticket={pos.ticket}, price_open={pos.price_open}")
             else:
-                print(f"ポジションクローズ失敗: ticket={pos.ticket}, retcode={result.retcode}")
+                logger.error(f"ポジションクローズ失敗: ticket={pos.ticket}, retcode={result.retcode}")
 
         # 5. 残した最良ポジションのストップロス（SL）を建値に変更してリスクフリーにする
         # 他ポジションの決済処理がMT5サーバー側で反映されるのを少し待つ
         time.sleep(0.5)
         updated_positions = mt5.positions_get(symbol=self.symbol)
         if not updated_positions:
-            print("最良ポジションが見つかりません（既に決済された可能性があります）")
+            logger.info("最良ポジションが見つかりません（既に決済された可能性があります）")
             return
 
         best_pos_updated = next((p for p in updated_positions if p.ticket == best_pos.ticket), None)
         if best_pos_updated is None:
-            print(f"最良ポジション (ticket={best_pos.ticket}) の再取得に失敗しました")
+            logger.warning(f"最良ポジション (ticket={best_pos.ticket}) の再取得に失敗しました")
             return
 
         tick = mt5.symbol_info_tick(self.symbol)
         sym_info = mt5.symbol_info(self.symbol)
         if tick is None or sym_info is None:
-            print("シンボル情報またはティック情報の取得に失敗したため、SL変更をスキップします")
+            logger.warning("シンボル情報またはティック情報の取得に失敗したため、SL変更をスキップします")
             return
 
         stops_level = sym_info.trade_stops_level * sym_info.point
@@ -323,15 +340,16 @@ class GridManager:
             if target_sl <= max_allowed_sl:
                 is_sl_valid = True
             else:
-                print(f"ストップレベル違反のため建値SLを設定できません。建値: {target_sl:.2f}, 設定可能最大値: {max_allowed_sl:.2f} (Bid: {tick.bid:.2f}, StopsLevel: {stops_level:.4f})")
+                logger.warning(f"ストップレベル違反のため建値SLを設定できません。建値: {target_sl:.2f}, 設定可能最大値: {max_allowed_sl:.2f} (Bid: {tick.bid:.2f}, StopsLevel: {stops_level:.4f})")
         else:
             # 売り: SL >= Ask + StopsLevel
             min_allowed_sl = tick.ask + stops_level
             if target_sl >= min_allowed_sl:
                 is_sl_valid = True
             else:
-                print(f"ストップレベル違反のため建値SLを設定できません。建値: {target_sl:.2f}, 設定可能最小値: {min_allowed_sl:.2f} (Ask: {tick.ask:.2f}, StopsLevel: {stops_level:.4f})")
+                logger.warning(f"ストップレベル違反のため建値SLを設定できません。建値: {target_sl:.2f}, 設定可能最小値: {min_allowed_sl:.2f} (Ask: {tick.ask:.2f}, StopsLevel: {stops_level:.4f})")
 
+        sl_status = "スキップ（ストップレベル違反）"
         if is_sl_valid:
             sl_request = {
                 "action": mt5.TRADE_ACTION_SLTP,
@@ -342,14 +360,23 @@ class GridManager:
             }
             result = self.send(sl_request)
             if result.retcode == mt5.TRADE_RETCODE_DONE:
-                print(f"最良ポジション {best_pos_updated.ticket} の逆指値(SL)を建値 {target_sl:.2f} に設定しました (リスクフリー化完了)")
+                sl_status = f"建値 {target_sl:.2f} に設定完了"
+                logger.info(f"最良ポジション {best_pos_updated.ticket} の逆指値(SL)を建値 {target_sl:.2f} に設定しました (リスクフリー化完了)")
             else:
-                print(f"最良ポジションの逆指値設定に失敗しました: ticket={best_pos_updated.ticket}, retcode={result.retcode}")
+                sl_status = f"設定失敗 (retcode={result.retcode})"
+                logger.error(f"最良ポジションの逆指値設定に失敗しました: ticket={best_pos_updated.ticket}, retcode={result.retcode}")
         else:
-            print("リスクフリーSLの設定をスキップします。")
+            logger.warning("リスクフリーSLの設定をスキップします。")
+
+        self.send_discord_message(
+            f"✅ **[{self.symbol}] ブレイクアウト利確 ({direction_str})**\n"
+            f"・決済ポジション: {', '.join(closed_tickets) if closed_tickets else 'なし'}\n"
+            f"・残存最良ポジション: ticket={best_pos_updated.ticket} (建値 {best_pos_updated.price_open:.2f})\n"
+            f"・建値SL: {sl_status}"
+        )
 
     @guarded
-    def check_and_execute_half_close(self, current_price):
+    def check_and_execute_half_close(self, current_price, ask_price=None):
         if self.half_close_done:
             return
 
@@ -357,32 +384,36 @@ class GridManager:
         if not positions:
             return
 
+        bid_price = current_price
+        close_buy_price = ask_price if ask_price is not None else current_price
         is_buy = (self.state.direction == "buy")
-        
+
         if is_buy:
             best_pos = min(positions, key=lambda p: p.price_open)
-            profit_pips = current_price - best_pos.price_open
+            profit_pips = bid_price - best_pos.price_open
         else:
             best_pos = max(positions, key=lambda p: p.price_open)
-            profit_pips = best_pos.price_open - current_price
+            profit_pips = best_pos.price_open - close_buy_price
 
         if profit_pips >= self.half_close_dist:
-            print(f"部分利確トリガー検知 (利益幅: {profit_pips:.2f} >= 設定幅: {self.half_close_dist})")
-            
+            logger.info(f"部分利確トリガー検知 (利益幅: {profit_pips:.2f} >= 設定幅: {self.half_close_dist})")
+            closed_details = []
+
             for pos in positions:
                 half_vol = round(pos.volume / 2, 2)
                 if half_vol < 0.01:
                     continue
-                
+
                 close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
-                
+                exec_price = bid_price if close_type == mt5.ORDER_TYPE_SELL else close_buy_price
+
                 request = {
                     "action": mt5.TRADE_ACTION_DEAL,
                     "symbol": self.symbol,
                     "volume": half_vol,
                     "type": close_type,
                     "position": pos.ticket,
-                    "price": current_price,
+                    "price": exec_price,
                     "deviation": 20,
                     "magic": 123456,
                     "comment": "grid half close",
@@ -391,40 +422,50 @@ class GridManager:
                 }
                 result = self.send(request)
                 if result.retcode == mt5.TRADE_RETCODE_DONE:
-                    print(f"ポジション {pos.ticket} を半分決済しました (ロット: {pos.volume} -> {half_vol})")
+                    logger.info(f"ポジション {pos.ticket} を半分決済しました (ロット: {pos.volume} -> {half_vol})")
+                    closed_details.append(f"ticket={pos.ticket} ({pos.volume}→{half_vol})")
                 else:
-                    print(f"半分決済失敗: ticket={pos.ticket}, retcode={result.retcode}")
-                    
+                    logger.error(f"半分決済失敗: ticket={pos.ticket}, retcode={result.retcode}")
+
             self.half_close_done = True
+            if closed_details:
+                self.send_discord_message(
+                    f"💰 **[{self.symbol}] 部分利確（ハーフクローズ）**\n"
+                    f"・利益幅: {profit_pips:.2f} (>= {self.half_close_dist})\n"
+                    f"・対象: {', '.join(closed_details)}"
+                )
 
     @guarded
     def run_executor(self):
         while True:
             self.check_terminal()
-            if self.state.is_new_request:
+            req = self.state.claim_new_request()
+            if req is not None:
+                min_p, max_p, direction, version = req
                 self.close_all_positions()
-                self.place_grid_orders()
+                self.place_grid_orders(min_p=min_p, max_p=max_p, direction=direction)
                 self.half_close_done = False
                 self.zone_entered = False
                 self.last_m1_time = None
-                self.state.is_new_request = False
+                self.state.complete_request(version)
             time.sleep(1)
 
     @guarded
     def run_monitor(self):
-        print("監視ループ開始...")
+        logger.info("監視ループ開始...")
         while True:
             self.check_terminal()
+            min_p, max_p, direction, is_new_request, version = self.state.snapshot()
             # ゾーンが設定されており、かつ新規配置リクエストの処理が完了している場合のみ監視
-            if self.state.min_price > 0 and not self.state.is_new_request:
+            if min_p > 0 and not is_new_request:
                 tick = mt5.symbol_info_tick(self.symbol)
 
                 if tick:
                     current_price = tick.bid
-                    self.check_and_execute_half_close(current_price)
+                    self.check_and_execute_half_close(tick.bid, tick.ask)
                     atr = self.get_atr()
                     buffer = atr * self.atr_multiplier
-                    is_buy = (self.state.direction == "buy")
+                    is_buy = (direction == "buy")
 
                     # 1分足(M1)の確定判定
                     m1_confirmed = False
@@ -441,43 +482,58 @@ class GridManager:
                             m1_close_price = rates[0]['close'] # 直前に確定した1分足の終値
                             self.last_m1_time = latest_m1_time
 
-                    # ゾーンへの進入判定
+                    # ゾーンへの進入判定（価格がゾーン内に入った、または既にポジションが約定している）
                     if not self.zone_entered:
-                        if self.state.min_price <= current_price <= self.state.max_price:
+                        if min_p <= current_price <= max_p:
                             self.zone_entered = True
-                            print(f"価格がゾーン内に進入しました (Price: {current_price:.2f}, Range: {self.state.min_price:.2f} - {self.state.max_price:.2f})")
+                            logger.info(f"価格がゾーン内に進入しました (Price: {current_price:.2f}, Range: {min_p:.2f} - {max_p:.2f})")
+                        elif mt5.positions_get(symbol=self.symbol):
+                            self.zone_entered = True
+                            logger.info(f"ポジション約定を検知したためゾーン進入とみなします (Price: {current_price:.2f}, Range: {min_p:.2f} - {max_p:.2f})")
 
                     # 1. 損切り判定 (一度ゾーンに進入した、かつ監視中の場合のみ、リアルタイム現在価格で実行)
                     if self.zone_entered:
                         if is_buy:
                             # 買いグリッドの損切り (下限割れ、バッファあり)
-                            if current_price < (self.state.min_price - buffer):
-                                print(f"ゾーン下限逸脱（買い損切り）検知! (Price: {current_price}, SLライン: {self.state.min_price - buffer:.2f}, ATR: {atr:.2f})")
+                            sl_line = min_p - buffer
+                            if current_price < sl_line:
+                                logger.warning(f"ゾーン下限逸脱（買い損切り）検知! (Price: {current_price}, SLライン: {sl_line:.2f}, ATR: {atr:.2f})")
                                 self.close_all_positions()
-                                self.state.min_price = 0.0 # 監視終了
+                                self.send_discord_message(
+                                    f"🛑 **[{self.symbol}] 損切り実行（買い）**\n"
+                                    f"・現在価格: {current_price:.2f} < SLライン: {sl_line:.2f}\n"
+                                    f"・ゾーン: {min_p:.2f} - {max_p:.2f} (ATR: {atr:.2f})"
+                                )
+                                self.state.clear_zone(version) # 監視終了
                                 continue
                         else:
                             # 売りグリッドの損切り (上限突破、バッファあり)
-                            if current_price > (self.state.max_price + buffer):
-                                print(f"ゾーン上限逸脱（売り損切り）検知! (Price: {current_price}, SLライン: {self.state.max_price + buffer:.2f}, ATR: {atr:.2f})")
+                            sl_line = max_p + buffer
+                            if current_price > sl_line:
+                                logger.warning(f"ゾーン上限逸脱（売り損切り）検知! (Price: {current_price}, SLライン: {sl_line:.2f}, ATR: {atr:.2f})")
                                 self.close_all_positions()
-                                self.state.min_price = 0.0 # 監視終了
+                                self.send_discord_message(
+                                    f"🛑 **[{self.symbol}] 損切り実行（売り）**\n"
+                                    f"・現在価格: {current_price:.2f} > SLライン: {sl_line:.2f}\n"
+                                    f"・ゾーン: {min_p:.2f} - {max_p:.2f} (ATR: {atr:.2f})"
+                                )
+                                self.state.clear_zone(version) # 監視終了
                                 continue
 
                     # 2. 利確判定 (一度ゾーンに進入した、かつ監視中の場合のみ、1分足確定時の終値で実行)
                     if self.zone_entered and m1_confirmed:
                         if is_buy:
                             # 買いグリッドの利確 (1分足終値が上限突破、バッファなし)
-                            if m1_close_price > self.state.max_price:
-                                print(f"1分足確定による利確検知（買い）! (M1終値: {m1_close_price:.2f}, TPライン: {self.state.max_price:.2f})")
+                            if m1_close_price > max_p:
+                                logger.info(f"1分足確定による利確検知（買い）! (M1終値: {m1_close_price:.2f}, TPライン: {max_p:.2f})")
                                 self.handle_breakout_exit(is_buy=True)
-                                self.state.min_price = 0.0 # 監視終了
+                                self.state.clear_zone(version) # 監視終了
                         else:
                             # 売りグリッドの利確 (1分足終値が下限割れ、バッファなし)
-                            if m1_close_price < self.state.min_price:
-                                print(f"1分足確定による利確検知（売り）! (M1終値: {m1_close_price:.2f}, TPライン: {self.state.min_price:.2f})")
+                            if m1_close_price < min_p:
+                                logger.info(f"1分足確定による利確検知（売り）! (M1終値: {m1_close_price:.2f}, TPライン: {min_p:.2f})")
                                 self.handle_breakout_exit(is_buy=False)
-                                self.state.min_price = 0.0 # 監視終了
+                                self.state.clear_zone(version) # 監視終了
 
             time.sleep(1)
 

@@ -32,6 +32,56 @@ class WebhookAuthTests(unittest.TestCase):
         self.assertTrue(self.state.is_new_request)
         self.assertEqual((self.state.min_price, self.state.max_price, self.state.direction), (2300.5, 2310.0, 'sell'))
 
+    def test_v4_envelope_zone_event_updates_zone(self):
+        data = {
+            'auth_token': TOKEN,
+            'payload': {
+                'ver': '2.0',
+                'event': 'zone',
+                'id': '1',
+                'symbol': 'XAUUSD',
+                'tf': '1',
+                'time': 1700000000000,
+                'wave_dir': 'up',
+                'trade_dir': 'sell',
+                'entry_mode': 'touch',
+                'zone_min': 2340.5,
+                'zone_max': 2355.25,
+                'entry': 2347.88,
+                'sl': 2365.0,
+                'tp': 2320.0,
+            }
+        }
+        result = post(self.server, data)
+        self.assertEqual(result, {'status': 'received', 'direction': 'sell', 'zone': [2340.5, 2355.25]})
+        self.assertTrue(self.state.is_new_request)
+        self.assertEqual((self.state.min_price, self.state.max_price, self.state.direction), (2340.5, 2355.25, 'sell'))
+
+    def test_v4_non_zone_events_are_ignored(self):
+        for event, extra in (
+            ('entry', {'zone_min': 2340.0, 'zone_max': 2355.0, 'trade_dir': 'sell'}),
+            ('cancel', {'trade_dir': 'sell', 'reason': 'expired'}),
+            ('zone_filtered', {'zone_min': 2340.0, 'zone_max': 2355.0, 'trade_dir': 'buy', 'reason': 'adx'}),
+        ):
+            with self.subTest(event=event):
+                result = post(self.server, {'auth_token': TOKEN, 'payload': {'event': event, **extra}})
+                self.assertEqual(result, {'status': 'ignored', 'event': event})
+                self.assertFalse(self.state.is_new_request)
+
+    def test_v4_invalid_auth_token_or_payload_is_rejected(self):
+        self.assertRejected({'auth_token': 'wrong-' + TOKEN, 'payload': {'event': 'zone', 'zone_min': 1, 'zone_max': 2, 'trade_dir': 'buy'}}, 401)
+        self.assertRejected({'auth_token': TOKEN, 'payload': 'not-a-dict'}, 400)
+        self.assertRejected({'auth_token': TOKEN, 'payload': {'event': 'zone', 'zone_min': 1, 'zone_max': 2, 'trade_dir': 'invalid'}}, 400)
+        self.assertRejected({'auth_token': TOKEN, 'payload': {'event': 'zone', 'zone_min': None, 'zone_max': 2, 'trade_dir': 'buy'}}, 400)
+
+    def test_v4_auth_token_is_not_logged(self):
+        with self.assertLogs('xau_grid_bot.server', level='INFO') as cm:
+            post(self.server, {'auth_token': TOKEN, 'payload': {'event': 'zone', 'zone_min': 1, 'zone_max': 2, 'trade_dir': 'buy'}})
+            with self.assertRaises(HTTPException):
+                post(self.server, {'auth_token': 'wrong-' + TOKEN, 'payload': {'event': 'zone', 'zone_min': 1, 'zone_max': 2, 'trade_dir': 'buy'}})
+        logged = ' '.join(cm.output)
+        self.assertNotIn(TOKEN, logged)
+
     def test_missing_wrong_or_non_string_token_is_rejected(self):
         for token in (None, '', TOKEN[:-1], TOKEN + 'x', 123, [TOKEN]):
             with self.subTest(token=token):
@@ -47,12 +97,11 @@ class WebhookAuthTests(unittest.TestCase):
                 self.assertRejected({**data, 'token': TOKEN}, 400)
 
     def test_token_is_not_logged(self):
-        from unittest.mock import patch
-        with patch('builtins.print') as printed:
+        with self.assertLogs('xau_grid_bot.server', level='INFO') as cm:
             post(self.server, {'min': 1, 'max': 2, 'token': TOKEN})
             with self.assertRaises(HTTPException):
                 post(self.server, {'min': 1, 'max': 2, 'token': 'wrong-' + TOKEN})
-        logged = ' '.join(str(a) for call in printed.call_args_list for a in call.args)
+        logged = ' '.join(cm.output)
         self.assertNotIn(TOKEN, logged)
 
     def test_server_requires_token(self):

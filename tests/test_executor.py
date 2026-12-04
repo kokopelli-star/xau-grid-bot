@@ -207,5 +207,133 @@ class TestGridManager(unittest.TestCase):
         # 監視が終了していること
         self.assertEqual(self.state.min_price, 0.0)
 
+    @patch('executor.mt5')
+    def test_sell_half_close_uses_ask_price(self, mock_mt5):
+        """売りポジションの部分利確はAsk価格で利益判定・決済注文を行うこと"""
+        self.state.update_zone(2340.0, 2360.0, "sell")
+        self.state.is_new_request = False
+
+        mock_position = MagicMock()
+        mock_position.ticket = 5003
+        mock_position.volume = 0.02
+        mock_position.price_open = 2360.0
+        mock_position.type = 1  # POSITION_TYPE_SELL
+
+        mock_mt5.positions_get.return_value = [mock_position]
+        mock_mt5.POSITION_TYPE_BUY = 0
+        mock_mt5.ORDER_TYPE_BUY = 0
+        mock_mt5.ORDER_TYPE_SELL = 1
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+        mock_mt5.TRADE_ACTION_DEAL = 1
+        mock_mt5.order_send.return_value.retcode = 10009
+        mock_mt5.symbol_info.return_value.filling_mode = 2
+
+        # Bid=2349.5 (幅10.5) でも Ask=2350.5 (幅9.5 < 10.0) ならまだ発火しない
+        self.manager.check_and_execute_half_close(2349.5, ask_price=2350.5)
+        mock_mt5.order_send.assert_not_called()
+        self.assertFalse(self.manager.half_close_done)
+
+        # Ask=2349.8 (幅10.2 >= 10.0) で発火し、注文価格にAskが使われる
+        with patch.object(self.manager, 'send_discord_message') as mock_discord:
+            self.manager.check_and_execute_half_close(2349.0, ask_price=2349.8)
+        mock_mt5.order_send.assert_called_once()
+        sent_request = mock_mt5.order_send.call_args[0][0]
+        self.assertEqual(sent_request["type"], mock_mt5.ORDER_TYPE_BUY)
+        self.assertEqual(sent_request["price"], 2349.8)
+        self.assertTrue(self.manager.half_close_done)
+        mock_discord.assert_called_once()
+
+    @patch('executor.time.sleep')
+    @patch('executor.mt5')
+    def test_zone_entered_detected_via_existing_position(self, mock_mt5, mock_sleep):
+        """急変動でゾーン内を通過済みでも建玉が存在すればzone_enteredが立ち損切りが発動すること"""
+        pos = MagicMock()
+        pos.ticket = 5004
+        pos.volume = 0.02
+        pos.price_open = 2345.0
+        pos.type = 0  # POSITION_TYPE_BUY
+
+        mock_mt5.orders_get.return_value = []
+        mock_mt5.positions_get.side_effect = [[pos], [pos], []]
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+        mock_mt5.order_send.return_value.retcode = 10009
+        mock_mt5.TRADE_ACTION_DEAL = 1
+        mock_mt5.POSITION_TYPE_BUY = 0
+        mock_mt5.ORDER_TYPE_SELL = 1
+        mock_mt5.symbol_info.return_value.filling_mode = 2
+        mock_mt5.copy_rates_from_pos.return_value = self._get_mock_rates(15, 2355.0, 2345.0, 2350.0)
+
+        # 最初からゾーン下限 - buffer (2335.0) を割っている
+        tick = MagicMock()
+        tick.bid = 2334.0
+        tick.ask = 2334.5
+        mock_mt5.symbol_info_tick.return_value = tick
+
+        self.manager.half_close_done = True
+        self.manager.zone_entered = False
+        mock_sleep.side_effect = lambda s: (_ for _ in ()).throw(InterruptedError()) if s == 1 else None
+
+        with patch.object(self.manager, 'send_discord_message') as mock_discord:
+            with self.assertRaises(BindingError):
+                self.manager.run_monitor()
+
+        self.assertTrue(self.manager.zone_entered)
+        self.assertEqual(self.state.min_price, 0.0)
+        # 損切り通知 + ループ終了例外の異常停止通知
+        self.assertTrue(any("損切り実行" in call.args[0] for call in mock_discord.call_args_list))
+
+    def test_executor_does_not_drop_new_request_arriving_mid_execution(self):
+        """発注処理中に新しいWebhookが到着してもis_new_requestが消されないこと"""
+        self.state.update_zone(2340.0, 2360.0, "buy")
+        req = self.state.claim_new_request()
+        self.assertIsNotNone(req)
+        _, _, _, first_version = req
+
+        # 発注処理中に別スレッドから新しいゾーンが到着
+        self.state.update_zone(2370.0, 2390.0, "sell")
+        self.state.complete_request(first_version)
+
+        # 新リクエストが取りこぼされず残っていること
+        self.assertTrue(self.state.is_new_request)
+        next_req = self.state.claim_new_request()
+        self.assertEqual(next_req[:3], (2370.0, 2390.0, "sell"))
+
+    @patch('executor.mt5')
+    def test_guarded_failure_notifies_discord_once(self, mock_mt5):
+        """ガード異常停止時にDiscord通知が1回だけ送信されること"""
+        self.manager.binding.check.side_effect = BindingError("mismatch")
+        with patch.object(self.manager, 'send_discord_message') as mock_discord:
+            with self.assertRaises(BindingError):
+                self.manager.place_grid_orders()
+            with self.assertRaises(BindingError):
+                self.manager.close_all_positions()
+        mock_discord.assert_called_once()
+        self.assertIn("異常停止", mock_discord.call_args[0][0])
+
+    def test_setup_logging_writes_timestamped_file(self):
+        """タイムスタンプ付きログファイルが出力されること"""
+        import logging
+        import re
+        import tempfile
+        from pathlib import Path
+        from bot_logging import LOGGER_NAME, setup_logging, get_logger
+
+        root = logging.getLogger(LOGGER_NAME)
+        old_handlers = list(root.handlers)
+        root.handlers.clear()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                setup_logging(log_dir=tmpdir, filename="test.log")
+                get_logger("test").info("hello-log")
+                for h in root.handlers:
+                    h.flush()
+                content = (Path(tmpdir) / "test.log").read_text(encoding="utf-8")
+                self.assertRegex(content, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[INFO\] xau_grid_bot\.test: hello-log")
+                for h in list(root.handlers):
+                    h.close()
+                    root.removeHandler(h)
+        finally:
+            root.handlers.extend(old_handlers)
+
 if __name__ == '__main__':
     unittest.main()

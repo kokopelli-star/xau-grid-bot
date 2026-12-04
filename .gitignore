@@ -5,3 +5,4 @@ __pycache__/
 terminal.local.json
 *-private.json
 webhook.local.token
+logs/
