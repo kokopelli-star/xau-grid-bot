@@ -4,7 +4,9 @@ import re
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
 import uvicorn
+from bot_logging import get_logger
 
+logger = get_logger("server")
 MIN_TOKEN_LENGTH = 32
 
 
@@ -36,22 +38,54 @@ class TradingServer:
 
     async def webhook(self, data: dict):
         # TradingView cannot send custom headers, so the secret travels in the body.
-        supplied = data.get("token")
+        # Supports both v4 envelope ({"auth_token": ..., "payload": {...}}) and legacy flat JSON.
+        is_envelope = "auth_token" in data
+        supplied = data.get("auth_token") if is_envelope else data.get("token")
         if not isinstance(supplied, str) or not hmac.compare_digest(supplied.encode('utf-8'), self.token):
-            print("[Webhook Rejected] 認証失敗")
+            logger.warning("[Webhook Rejected] 認証失敗")
             raise HTTPException(status_code=401, detail="unauthorized")
-        payload = {k: v for k, v in data.items() if k != "token"}
-        print(f"[Webhook Received] POST data: {payload}")
+
+        if is_envelope:
+            raw_payload = data.get("payload")
+            if not isinstance(raw_payload, dict):
+                raise HTTPException(status_code=400, detail="payload required")
+            payload = {k: v for k, v in raw_payload.items() if k not in ("token", "auth_token")}
+        else:
+            payload = {k: v for k, v in data.items() if k not in ("token", "auth_token")}
+
+        logger.info(f"[Webhook Received] POST data: {payload}")
+
+        # v4 PineScript sends zone / entry / cancel / zone_filtered events.
+        # Only "zone" events trigger a new grid placement.
+        if "event" in payload:
+            event = payload.get("event")
+            if event != "zone":
+                return {
+                    "status": "ignored",
+                    "event": str(event)
+                }
+
+        min_raw = payload["zone_min"] if "zone_min" in payload else payload.get("min")
+        max_raw = payload["zone_max"] if "zone_max" in payload else payload.get("max")
+        if min_raw is None or max_raw is None:
+            raise HTTPException(status_code=400, detail="min/max required")
         try:
-            min_p = float(payload["min"])
-            max_p = float(payload["max"])
-        except (KeyError, TypeError, ValueError):
+            min_p = float(min_raw)
+            max_p = float(max_raw)
+        except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="min/max required") from None
         if not (math.isfinite(min_p) and math.isfinite(max_p)):
             raise HTTPException(status_code=400, detail="min/max must be finite")
-        direction = str(payload.get("direction", "buy")).lower()
-        if direction not in ["buy", "sell"]:
-            direction = "buy"
+
+        if "trade_dir" in payload:
+            direction = str(payload.get("trade_dir", "")).lower()
+            if direction not in ("buy", "sell"):
+                raise HTTPException(status_code=400, detail="trade_dir must be buy or sell")
+        else:
+            direction = str(payload.get("direction", "buy")).lower()
+            if direction not in ("buy", "sell"):
+                direction = "buy"
+
         self.state.update_zone(min_p, max_p, direction)
         return {
             "status": "received",

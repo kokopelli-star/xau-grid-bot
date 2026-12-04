@@ -7,7 +7,10 @@ from executor import GridManager
 from server import TradingServer, load_token
 from terminal_binding import TerminalSpec, TerminalBinding, BindingError
 from terminal_process import find_running_terminal
+from bot_logging import get_logger, setup_logging
 import MetaTrader5 as mt5
+
+logger = get_logger("main")
 
 
 def main():
@@ -41,7 +44,7 @@ def main():
                 manager.run_executor()
             except Exception:
                 binding.stop()
-                print('執行停止。端末・口座と未確定注文の確認が必要です。')
+                logger.error('執行停止。端末・口座と未確定注文の確認が必要です。')
         threading.Thread(target=server.run, daemon=True).start()
         worker = threading.Thread(target=executor, daemon=True)
         worker.start()
@@ -52,7 +55,7 @@ def main():
             worker.join()
     except (Exception, KeyboardInterrupt):
         if binding is not None: binding.stop()
-        print('起動・売買処理停止。ローカル設定、専用端末、未確定注文を確認してください。')
+        logger.error('起動・売買処理停止。ローカル設定、専用端末、未確定注文を確認してください。')
         return 1
     finally:
         if attempted: mt5.shutdown()
@@ -61,4 +64,5 @@ def main():
 
 
 if __name__ == '__main__':
+    setup_logging()
     raise SystemExit(main())
