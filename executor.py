@@ -7,6 +7,10 @@ from bot_logging import get_logger
 
 logger = get_logger("executor")
 
+# 一時的な価格変動等で再試行可能なMT5リターンコード (REQUOTE, PRICE_CHANGED, PRICE_OFF)
+RETRYABLE_RETCODES = frozenset({10004, 10020, 10021})
+DEAL_MAX_RETRIES = 3
+
 
 def guarded(method):
     @wraps(method)
@@ -14,7 +18,8 @@ def guarded(method):
         try:
             self.check_terminal()
             return method(self, *args, **kwargs)
-        except Exception:
+        except Exception as exc:
+            logger.error("処理 %s で異常停止ガードが作動しました (%s: %s)", method.__name__, type(exc).__name__, exc)
             if self.binding is not None: self.binding.stop()
             if not getattr(self, "_stop_notified", False):
                 self._stop_notified = True
@@ -40,23 +45,49 @@ class GridManager:
         self.zone_entered = False
         self.last_m1_time = None
         self._stop_notified = False
+        self._disconnected_logged = False
+
+    def _is_temporarily_disconnected(self):
+        if self.binding is None:
+            return False
+        checker = getattr(self.binding, "is_temporarily_disconnected", None)
+        if not callable(checker):
+            return False
+        return checker(mt5) is True
 
     def check_terminal(self):
         if self.binding is None:
             raise BindingError('専用端末設定がありません。発注しません。')
         self.binding.check(mt5, trading=True)
 
-    def send(self, request):
+    def send(self, request, *, allow_nonfatal_reject=False):
         if self.binding is None:
             raise BindingError('専用端末設定がありません。発注しません。')
         # Keep result classification and the stop latch atomic across both workers.
         with self.binding.lock:
             self.check_terminal()
             result = self.binding.send(mt5, request)
-            if result is None or getattr(result, 'retcode', None) not in (10008, 10009, 10010):
+            retcode = getattr(result, 'retcode', None)
+            comment = getattr(result, 'comment', '')
+            action = request.get('action')
+            if result is None:
+                logger.error("order_send 結果が None（送信成否不明）のため停止: action=%s", action)
                 self.binding.stop()
                 raise BindingError('注文結果未確認または拒否。追加送信を停止し本人照合が必要です。')
-            return result
+            if retcode in (10008, 10009, 10010):
+                return result
+            if allow_nonfatal_reject:
+                logger.warning(
+                    "注文がブローカーにより拒否されました（処理継続）: action=%s, retcode=%s, comment=%s",
+                    action, retcode, comment,
+                )
+                return result
+            logger.error(
+                "注文結果未確認または拒否のため停止: action=%s, retcode=%s, comment=%s",
+                action, retcode, comment,
+            )
+            self.binding.stop()
+            raise BindingError('注文結果未確認または拒否。追加送信を停止し本人照合が必要です。')
 
     def get_filling_mode(self):
         info = mt5.symbol_info(self.symbol)
@@ -209,28 +240,35 @@ class GridManager:
         positions = mt5.positions_get(symbol=self.symbol)
         if positions:
             for pos in positions:
-                tick = mt5.symbol_info_tick(self.symbol)
-                if tick is None:
-                    logger.warning(f"ティック情報の取得に失敗したため、ポジション {pos.ticket} をクローズできません")
-                    continue
-                close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
-                price = tick.bid if close_type == mt5.ORDER_TYPE_SELL else tick.ask
-                request = {
-                    "action": mt5.TRADE_ACTION_DEAL,
-                    "symbol": self.symbol,
-                    "volume": pos.volume,
-                    "type": close_type,
-                    "position": pos.ticket,
-                    "price": price,
-                    "deviation": 20,
-                    "magic": 123456,
-                    "comment": "grid close all",
-                    "type_time": mt5.ORDER_TIME_GTC,
-                    "type_filling": self.get_filling_mode(),
-                }
-                result = self.send(request)
-                if result.retcode != mt5.TRADE_RETCODE_DONE:
+                for attempt in range(1, DEAL_MAX_RETRIES + 1):
+                    tick = mt5.symbol_info_tick(self.symbol)
+                    if tick is None:
+                        logger.warning(f"ティック情報の取得に失敗したため、ポジション {pos.ticket} をクローズできません")
+                        break
+                    close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
+                    price = tick.bid if close_type == mt5.ORDER_TYPE_SELL else tick.ask
+                    request = {
+                        "action": mt5.TRADE_ACTION_DEAL,
+                        "symbol": self.symbol,
+                        "volume": pos.volume,
+                        "type": close_type,
+                        "position": pos.ticket,
+                        "price": price,
+                        "deviation": 20,
+                        "magic": 123456,
+                        "comment": "grid close all",
+                        "type_time": mt5.ORDER_TIME_GTC,
+                        "type_filling": self.get_filling_mode(),
+                    }
+                    result = self.send(request, allow_nonfatal_reject=True)
+                    if result.retcode == mt5.TRADE_RETCODE_DONE:
+                        break
+                    if result.retcode in RETRYABLE_RETCODES and attempt < DEAL_MAX_RETRIES:
+                        logger.warning(f"ポジションクローズ再試行 ({attempt}/{DEAL_MAX_RETRIES}): ticket={pos.ticket}, retcode={result.retcode}")
+                        time.sleep(0.3)
+                        continue
                     logger.error(f"ポジションクローズ失敗: ticket={pos.ticket}, retcode={result.retcode}")
+                    break
 
         # 決済完了を同期的に待機する（最大5秒）
         logger.info("ポジションの完全決済を待機中...")
@@ -285,31 +323,37 @@ class GridManager:
             if pos.ticket == best_pos.ticket:
                 continue
 
-            tick = mt5.symbol_info_tick(self.symbol)
-            if tick is None:
-                logger.warning(f"ティック情報の取得に失敗したため、ポジション {pos.ticket} をクローズできません")
-                continue
-            close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
-            price = tick.bid if close_type == mt5.ORDER_TYPE_SELL else tick.ask
-            request = {
-                "action": mt5.TRADE_ACTION_DEAL,
-                "symbol": self.symbol,
-                "volume": pos.volume,
-                "type": close_type,
-                "position": pos.ticket,
-                "price": price,
-                "deviation": 20,
-                "magic": 123456,
-                "comment": "grid profit exit",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": self.get_filling_mode(),
-            }
-            result = self.send(request)
-            if result.retcode == mt5.TRADE_RETCODE_DONE:
-                closed_tickets.append(str(pos.ticket))
-                logger.info(f"建値の悪いポジションをクローズしました: ticket={pos.ticket}, price_open={pos.price_open}")
-            else:
+            for attempt in range(1, DEAL_MAX_RETRIES + 1):
+                tick = mt5.symbol_info_tick(self.symbol)
+                if tick is None:
+                    logger.warning(f"ティック情報の取得に失敗したため、ポジション {pos.ticket} をクローズできません")
+                    break
+                close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
+                price = tick.bid if close_type == mt5.ORDER_TYPE_SELL else tick.ask
+                request = {
+                    "action": mt5.TRADE_ACTION_DEAL,
+                    "symbol": self.symbol,
+                    "volume": pos.volume,
+                    "type": close_type,
+                    "position": pos.ticket,
+                    "price": price,
+                    "deviation": 20,
+                    "magic": 123456,
+                    "comment": "grid profit exit",
+                    "type_time": mt5.ORDER_TIME_GTC,
+                    "type_filling": self.get_filling_mode(),
+                }
+                result = self.send(request, allow_nonfatal_reject=True)
+                if result.retcode == mt5.TRADE_RETCODE_DONE:
+                    closed_tickets.append(str(pos.ticket))
+                    logger.info(f"建値の悪いポジションをクローズしました: ticket={pos.ticket}, price_open={pos.price_open}")
+                    break
+                if result.retcode in RETRYABLE_RETCODES and attempt < DEAL_MAX_RETRIES:
+                    logger.warning(f"ブレイクアウト決済を再試行 ({attempt}/{DEAL_MAX_RETRIES}): ticket={pos.ticket}, retcode={result.retcode}")
+                    time.sleep(0.3)
+                    continue
                 logger.error(f"ポジションクローズ失敗: ticket={pos.ticket}, retcode={result.retcode}")
+                break
 
         # 5. 残した最良ポジションのストップロス（SL）を建値に変更してリスクフリーにする
         # 他ポジションの決済処理がMT5サーバー側で反映されるのを少し待つ
@@ -358,7 +402,7 @@ class GridManager:
                 "sl": target_sl,
                 "tp": best_pos_updated.tp  # 既存のTPを維持
             }
-            result = self.send(sl_request)
+            result = self.send(sl_request, allow_nonfatal_reject=True)
             if result.retcode == mt5.TRADE_RETCODE_DONE:
                 sl_status = f"建値 {target_sl:.2f} に設定完了"
                 logger.info(f"最良ポジション {best_pos_updated.ticket} の逆指値(SL)を建値 {target_sl:.2f} に設定しました (リスクフリー化完了)")
@@ -407,25 +451,35 @@ class GridManager:
                 close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
                 exec_price = bid_price if close_type == mt5.ORDER_TYPE_SELL else close_buy_price
 
-                request = {
-                    "action": mt5.TRADE_ACTION_DEAL,
-                    "symbol": self.symbol,
-                    "volume": half_vol,
-                    "type": close_type,
-                    "position": pos.ticket,
-                    "price": exec_price,
-                    "deviation": 20,
-                    "magic": 123456,
-                    "comment": "grid half close",
-                    "type_time": mt5.ORDER_TIME_GTC,
-                    "type_filling": self.get_filling_mode(),
-                }
-                result = self.send(request)
-                if result.retcode == mt5.TRADE_RETCODE_DONE:
-                    logger.info(f"ポジション {pos.ticket} を半分決済しました (ロット: {pos.volume} -> {half_vol})")
-                    closed_details.append(f"ticket={pos.ticket} ({pos.volume}→{half_vol})")
-                else:
+                for attempt in range(1, DEAL_MAX_RETRIES + 1):
+                    if attempt > 1:
+                        latest_tick = mt5.symbol_info_tick(self.symbol)
+                        if latest_tick is not None:
+                            exec_price = latest_tick.bid if close_type == mt5.ORDER_TYPE_SELL else latest_tick.ask
+                    request = {
+                        "action": mt5.TRADE_ACTION_DEAL,
+                        "symbol": self.symbol,
+                        "volume": half_vol,
+                        "type": close_type,
+                        "position": pos.ticket,
+                        "price": exec_price,
+                        "deviation": 20,
+                        "magic": 123456,
+                        "comment": "grid half close",
+                        "type_time": mt5.ORDER_TIME_GTC,
+                        "type_filling": self.get_filling_mode(),
+                    }
+                    result = self.send(request, allow_nonfatal_reject=True)
+                    if result.retcode == mt5.TRADE_RETCODE_DONE:
+                        logger.info(f"ポジション {pos.ticket} を半分決済しました (ロット: {pos.volume} -> {half_vol})")
+                        closed_details.append(f"ticket={pos.ticket} ({pos.volume}→{half_vol})")
+                        break
+                    if result.retcode in RETRYABLE_RETCODES and attempt < DEAL_MAX_RETRIES:
+                        logger.warning(f"半分決済を再試行 ({attempt}/{DEAL_MAX_RETRIES}): ticket={pos.ticket}, retcode={result.retcode}")
+                        time.sleep(0.3)
+                        continue
                     logger.error(f"半分決済失敗: ticket={pos.ticket}, retcode={result.retcode}")
+                    break
 
             self.half_close_done = True
             if closed_details:
@@ -438,6 +492,15 @@ class GridManager:
     @guarded
     def run_executor(self):
         while True:
+            if self._is_temporarily_disconnected():
+                if not self._disconnected_logged:
+                    self._disconnected_logged = True
+                    logger.warning("MT5サーバーとの接続が一時切断されています。復旧を待機します...")
+                time.sleep(5)
+                continue
+            if self._disconnected_logged:
+                self._disconnected_logged = False
+                logger.info("MT5サーバーとの接続復旧を確認しました。処理を再開します。")
             self.check_terminal()
             req = self.state.claim_new_request()
             if req is not None:
@@ -454,6 +517,15 @@ class GridManager:
     def run_monitor(self):
         logger.info("監視ループ開始...")
         while True:
+            if self._is_temporarily_disconnected():
+                if not self._disconnected_logged:
+                    self._disconnected_logged = True
+                    logger.warning("MT5サーバーとの接続が一時切断されています。復旧を待機します...")
+                time.sleep(5)
+                continue
+            if self._disconnected_logged:
+                self._disconnected_logged = False
+                logger.info("MT5サーバーとの接続復旧を確認しました。監視を再開します。")
             self.check_terminal()
             min_p, max_p, direction, is_new_request, version = self.state.snapshot()
             # ゾーンが設定されており、かつ新規配置リクエストの処理が完了している場合のみ監視

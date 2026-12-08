@@ -229,3 +229,49 @@ class ConcurrentLegacyStopTests(unittest.TestCase):
             self.assertEqual(first.result(timeout=2),'stopped')
             self.assertEqual(second.result(timeout=2),'stopped')
         api.order_send.assert_called_once()
+
+
+class TemporaryDisconnectTests(unittest.TestCase):
+    def test_temporary_disconnect_with_matching_identity_waits_and_recovers(self):
+        from executor import GridManager
+        from state import GridState
+
+        guard, api = setup_guard()
+        # 1) Initial guarded entry check: connected=True
+        # 2) Loop iter 1: connected=False -> is_temporarily_disconnected() returns True, sleeps 5s
+        # 3) Loop iter 2: connected=True -> recovers, then sleep(1) exits test loop
+        api.terminal_info.return_value.connected = True
+        manager = GridManager(GridState(), binding=guard)
+
+        call_count = {"n": 0}
+        def fake_sleep(sec):
+            call_count["n"] += 1
+            if sec == 5:
+                api.terminal_info.return_value.connected = True
+                return
+            raise InterruptedError("exit")
+
+        orig_is_disc = guard.is_temporarily_disconnected
+        seen_disc = {"once": False}
+        def toggle_disc(a):
+            if not seen_disc["once"]:
+                seen_disc["once"] = True
+                api.terminal_info.return_value.connected = False
+            return orig_is_disc(a)
+
+        with patch('executor.mt5', api), patch('executor.time.sleep', side_effect=fake_sleep), \
+             patch.object(guard, 'is_temporarily_disconnected', side_effect=toggle_disc), \
+             patch.object(manager, 'send_discord_message'):
+            with self.assertRaises(BindingError):
+                manager.run_monitor()
+
+        self.assertGreaterEqual(call_count["n"], 2)
+
+    def test_disconnect_with_account_mismatch_is_not_temporary(self):
+        guard, api = setup_guard()
+        api.terminal_info.return_value.connected = False
+        api.account_info.return_value.login = 999
+        self.assertFalse(guard.is_temporarily_disconnected(api))
+        with self.assertRaises(BindingError):
+            guard.check(api, trading=True)
+        self.assertTrue(guard.failed)
