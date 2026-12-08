@@ -3,6 +3,11 @@ import hashlib
 import json
 import ntpath
 import threading
+try:
+    from bot_logging import get_logger
+    _logger = get_logger("terminal_binding")
+except Exception:
+    _logger = None
 
 
 class BindingError(RuntimeError):
@@ -69,11 +74,36 @@ class TerminalBinding:
         with self.lock:
             self.failed = True
 
+    def is_temporarily_disconnected(self, api):
+        """Return True only when the exact bound terminal/account is alive but temporarily disconnected."""
+        with self.lock:
+            if self.failed:
+                return False
+            try:
+                if not self.target.alive() or canonical_path(self.target.path) != self.spec.exe:
+                    return False
+                terminal = api.terminal_info()
+                if terminal is None or terminal.connected is not False:
+                    return False
+                if (canonical_path(terminal.path) != self.spec.installation
+                        or canonical_path(terminal.data_path) != self.spec.data):
+                    return False
+                account = api.account_info()
+                if account is not None:
+                    if (type(account.login) is not int or account.login != self.spec.login
+                            or account.server != self.spec.server):
+                        return False
+                return True
+            except Exception:
+                return False
+
     def check(self, api, trading=False):
         with self.lock:
+            reason = 'guard check error'
             try:
                 if self.failed or not self.target.alive() or canonical_path(self.target.path) != self.spec.exe:
-                    raise BindingError('terminal process changed')
+                    reason = 'terminal process changed or already latched'
+                    raise BindingError(reason)
                 # Two observations reduce (but cannot eliminate) manual account-switch races.
                 for _ in range(2):
                     terminal, account = api.terminal_info(), api.account_info()
@@ -82,14 +112,25 @@ class TerminalBinding:
                         or canonical_path(terminal.data_path) != self.spec.data
                         or type(account.login) is not int or account.login != self.spec.login
                         or account.server != self.spec.server):
-                        raise BindingError('terminal or account mismatch')
+                        if terminal is None or account is None:
+                            reason = 'terminal_info or account_info unavailable'
+                        elif terminal.connected is not True:
+                            reason = 'terminal disconnected'
+                        else:
+                            reason = 'terminal or account mismatch'
+                        raise BindingError(reason)
                     if trading and (terminal.trade_allowed is not True
                         or getattr(terminal, 'tradeapi_disabled', True) is not False
                         or account.trade_allowed is not True or account.trade_expert is not True):
-                        raise BindingError('trading permission unavailable')
-                if not self.target.alive(): raise BindingError('terminal exited')
-            except Exception:
+                        reason = 'trading permission unavailable'
+                        raise BindingError(reason)
+                if not self.target.alive():
+                    reason = 'terminal exited'
+                    raise BindingError(reason)
+            except Exception as exc:
                 self.failed = True
+                if _logger is not None:
+                    _logger.error("TerminalBinding.check 失敗 (%s: %s)", type(exc).__name__, reason)
                 raise BindingError('terminal/account guard stopped; local review and restart required') from None
 
     def send(self, api, request, before_send=None):
@@ -101,7 +142,9 @@ class TerminalBinding:
                 result = api.order_send(request)
                 self.check(api, trading=True)
                 return result
-            except Exception:
+            except Exception as exc:
                 self.failed = True
+                if _logger is not None:
+                    _logger.error("TerminalBinding.send 失敗 (%s)", type(exc).__name__)
                 # This exception follows a potentially executed request. Never retry it blindly.
                 raise BindingError('sent request outcome unknown; guard stopped; reconcile before restart') from None

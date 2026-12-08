@@ -335,5 +335,86 @@ class TestGridManager(unittest.TestCase):
         finally:
             root.handlers.extend(old_handlers)
 
+    @patch('executor.time.sleep')
+    @patch('executor.mt5')
+    def test_breakout_exit_sltp_invalid_stops_does_not_stop_bot(self, mock_mt5, mock_sleep):
+        """建値SL設定がInvalid stops(10016)で拒否されてもボットが異常停止せず処理を完了すること"""
+        pos_best = MagicMock()
+        pos_best.ticket = 7001
+        pos_best.volume = 0.02
+        pos_best.price_open = 3759.37
+        pos_best.tp = 0.0
+        pos_best.type = 0  # POSITION_TYPE_BUY
+
+        mock_mt5.orders_get.return_value = []
+        mock_mt5.positions_get.return_value = [pos_best]
+        mock_mt5.TRADE_ACTION_SLTP = 6
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+        mock_mt5.symbol_info.return_value.trade_stops_level = 0
+        mock_mt5.symbol_info.return_value.point = 0.01
+
+        tick = MagicMock()
+        tick.bid = 3760.05
+        tick.ask = 3760.20
+        mock_mt5.symbol_info_tick.return_value = tick
+
+        reject_res = MagicMock()
+        reject_res.retcode = 10016  # INVALID_STOPS
+        reject_res.comment = "Invalid stops"
+        mock_mt5.order_send.return_value = reject_res
+
+        with patch.object(self.manager, 'send_discord_message') as mock_discord:
+            self.manager.handle_breakout_exit(is_buy=True)
+
+        # ボット停止ラッチが呼ばれていないこと
+        self.manager.binding.stop.assert_not_called()
+        mock_discord.assert_called_once()
+        self.assertIn("設定失敗 (retcode=10016)", mock_discord.call_args[0][0])
+
+    @patch('executor.time.sleep')
+    @patch('executor.mt5')
+    def test_breakout_exit_close_retries_on_requote_and_succeeds(self, mock_mt5, mock_sleep):
+        """決済注文でRequote(10004)が返った場合、最新ティックでリトライして成功すること"""
+        pos_best = MagicMock(ticket=7101, volume=0.02, price_open=3750.0, tp=0.0, type=0)
+        pos_worst = MagicMock(ticket=7102, volume=0.02, price_open=3755.0, tp=0.0, type=0)
+
+        mock_mt5.orders_get.return_value = []
+        mock_mt5.positions_get.side_effect = [[pos_best, pos_worst], [pos_best]]
+        mock_mt5.POSITION_TYPE_BUY = 0
+        mock_mt5.ORDER_TYPE_SELL = 1
+        mock_mt5.TRADE_ACTION_DEAL = 1
+        mock_mt5.TRADE_ACTION_SLTP = 6
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+        mock_mt5.symbol_info.return_value.trade_stops_level = 0
+        mock_mt5.symbol_info.return_value.point = 0.01
+        mock_mt5.symbol_info.return_value.filling_mode = 2
+
+        tick1 = MagicMock(bid=3760.0, ask=3760.2)
+        tick2 = MagicMock(bid=3760.1, ask=3760.3)
+        tick3 = MagicMock(bid=3760.2, ask=3760.4)
+        mock_mt5.symbol_info_tick.side_effect = [tick1, tick2, tick3]
+
+        requote = MagicMock(retcode=10004, comment="Requote")
+        done = MagicMock(retcode=10009, comment="Done")
+        mock_mt5.order_send.side_effect = [requote, done, done]
+
+        with patch.object(self.manager, 'send_discord_message') as mock_discord:
+            self.manager.handle_breakout_exit(is_buy=True)
+
+        self.manager.binding.stop.assert_not_called()
+        deal_calls = [c[0][0] for c in mock_mt5.order_send.call_args_list if c[0][0].get("action") == 1]
+        self.assertEqual(len(deal_calls), 2)
+        self.assertEqual(deal_calls[0]["price"], 3760.0)
+        self.assertEqual(deal_calls[1]["price"], 3760.1)
+        mock_discord.assert_called_once()
+
+    @patch('executor.mt5')
+    def test_allow_nonfatal_reject_still_stops_on_none_result(self, mock_mt5):
+        """allow_nonfatal_reject=Trueでも結果がNone(成否不明)なら必ず停止ラッチすること"""
+        mock_mt5.order_send.return_value = None
+        with self.assertRaises(BindingError):
+            self.manager.send({"action": 6}, allow_nonfatal_reject=True)
+        self.manager.binding.stop.assert_called_once()
+
 if __name__ == '__main__':
     unittest.main()

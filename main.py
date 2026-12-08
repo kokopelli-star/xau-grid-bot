@@ -42,9 +42,9 @@ def main():
         def executor():
             try:
                 manager.run_executor()
-            except Exception:
+            except Exception as exc:
                 binding.stop()
-                logger.error('執行停止。端末・口座と未確定注文の確認が必要です。')
+                logger.error('執行停止 (%s: %s)。端末・口座と未確定注文の確認が必要です。', type(exc).__name__, exc)
         threading.Thread(target=server.run, daemon=True).start()
         worker = threading.Thread(target=executor, daemon=True)
         worker.start()
@@ -53,9 +53,9 @@ def main():
         finally:
             binding.stop()
             worker.join()
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt) as exc:
         if binding is not None: binding.stop()
-        logger.error('起動・売買処理停止。ローカル設定、専用端末、未確定注文を確認してください。')
+        logger.error('起動・売買処理停止 (%s: %s)。ローカル設定、専用端末、未確定注文を確認してください。', type(exc).__name__, exc)
         return 1
     finally:
         if attempted: mt5.shutdown()
