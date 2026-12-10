@@ -416,5 +416,48 @@ class TestGridManager(unittest.TestCase):
             self.manager.send({"action": 6}, allow_nonfatal_reject=True)
         self.manager.binding.stop.assert_called_once()
 
+    @patch('executor.time.sleep')
+    @patch('executor.mt5')
+    def test_half_close_triggers_after_breakout_zone_cleared(self, mock_mt5, mock_sleep):
+        """ブレイクアウト利確でmin_price=0.0になった後も残存ポジションの半分利確が発動すること"""
+        self.state.update_zone(3750.0, 3760.0, "buy")
+        self.state.is_new_request = False
+        self.state.clear_zone()
+        self.assertEqual(self.state.min_price, 0.0)
+
+        pos = MagicMock()
+        pos.ticket = 5010
+        pos.volume = 0.02
+        pos.price_open = 3760.0
+        pos.type = 0  # POSITION_TYPE_BUY
+
+        mock_mt5.positions_get.return_value = [pos]
+        mock_mt5.POSITION_TYPE_BUY = 0
+        mock_mt5.ORDER_TYPE_SELL = 1
+        mock_mt5.TRADE_ACTION_DEAL = 1
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+        mock_mt5.order_send.return_value.retcode = 10009
+        mock_mt5.symbol_info.return_value.filling_mode = 2
+
+        tick = MagicMock()
+        tick.bid = 3770.5  # +10.5 >= 10.0
+        tick.ask = 3771.0
+        mock_mt5.symbol_info_tick.return_value = tick
+
+        self.manager.half_close_done = False
+        mock_sleep.side_effect = InterruptedError("Loop exit")
+
+        with patch.object(self.manager, 'send_discord_message') as mock_discord:
+            with self.assertRaises(BindingError):
+                self.manager.run_monitor()
+
+        mock_mt5.order_send.assert_called_once()
+        sent_request = mock_mt5.order_send.call_args[0][0]
+        self.assertEqual(sent_request["position"], 5010)
+        self.assertEqual(sent_request["volume"], 0.01)
+        self.assertEqual(sent_request["price"], 3770.5)
+        self.assertTrue(self.manager.half_close_done)
+        self.assertTrue(any("部分利確" in call.args[0] for call in mock_discord.call_args_list))
+
 if __name__ == '__main__':
     unittest.main()
