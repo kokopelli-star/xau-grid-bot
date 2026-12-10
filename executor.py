@@ -528,84 +528,89 @@ class GridManager:
                 logger.info("MT5サーバーとの接続復旧を確認しました。監視を再開します。")
             self.check_terminal()
             min_p, max_p, direction, is_new_request, version = self.state.snapshot()
-            # ゾーンが設定されており、かつ新規配置リクエストの処理が完了している場合のみ監視
-            if min_p > 0 and not is_new_request:
+            if not is_new_request:
                 tick = mt5.symbol_info_tick(self.symbol)
 
                 if tick:
-                    current_price = tick.bid
-                    self.check_and_execute_half_close(tick.bid, tick.ask)
-                    atr = self.get_atr()
-                    buffer = atr * self.atr_multiplier
-                    is_buy = (direction == "buy")
+                    # ブレイクアウト利確でゾーン監視終了(min_p == 0)した後も、
+                    # 残存ポジションに対する半分利確は継続して監視する
+                    if version > 0 and not self.half_close_done:
+                        self.check_and_execute_half_close(tick.bid, tick.ask)
 
-                    # 1分足(M1)の確定判定
-                    m1_confirmed = False
-                    m1_close_price = current_price
-                    rates = mt5.copy_rates_from_pos(self.symbol, mt5.TIMEFRAME_M1, 0, 2)
-                    if rates is not None and len(rates) >= 2:
-                        latest_m1_time = rates[1]['time']
-                        if self.last_m1_time is None:
-                            # 初回取得時はタイムスタンプを保存するのみ
-                            self.last_m1_time = latest_m1_time
-                        elif latest_m1_time != self.last_m1_time:
-                            # タイムスタンプが切り替わったら確定とみなす
-                            m1_confirmed = True
-                            m1_close_price = rates[0]['close'] # 直前に確定した1分足の終値
-                            self.last_m1_time = latest_m1_time
+                    # ゾーンが設定されている場合のみ進入・損切り・ブレイクアウト利確を監視
+                    if min_p > 0:
+                        current_price = tick.bid
+                        atr = self.get_atr()
+                        buffer = atr * self.atr_multiplier
+                        is_buy = (direction == "buy")
 
-                    # ゾーンへの進入判定（価格がゾーン内に入った、または既にポジションが約定している）
-                    if not self.zone_entered:
-                        if min_p <= current_price <= max_p:
-                            self.zone_entered = True
-                            logger.info(f"価格がゾーン内に進入しました (Price: {current_price:.2f}, Range: {min_p:.2f} - {max_p:.2f})")
-                        elif mt5.positions_get(symbol=self.symbol):
-                            self.zone_entered = True
-                            logger.info(f"ポジション約定を検知したためゾーン進入とみなします (Price: {current_price:.2f}, Range: {min_p:.2f} - {max_p:.2f})")
+                        # 1分足(M1)の確定判定
+                        m1_confirmed = False
+                        m1_close_price = current_price
+                        rates = mt5.copy_rates_from_pos(self.symbol, mt5.TIMEFRAME_M1, 0, 2)
+                        if rates is not None and len(rates) >= 2:
+                            latest_m1_time = rates[1]['time']
+                            if self.last_m1_time is None:
+                                # 初回取得時はタイムスタンプを保存するのみ
+                                self.last_m1_time = latest_m1_time
+                            elif latest_m1_time != self.last_m1_time:
+                                # タイムスタンプが切り替わったら確定とみなす
+                                m1_confirmed = True
+                                m1_close_price = rates[0]['close'] # 直前に確定した1分足の終値
+                                self.last_m1_time = latest_m1_time
 
-                    # 1. 損切り判定 (一度ゾーンに進入した、かつ監視中の場合のみ、リアルタイム現在価格で実行)
-                    if self.zone_entered:
-                        if is_buy:
-                            # 買いグリッドの損切り (下限割れ、バッファあり)
-                            sl_line = min_p - buffer
-                            if current_price < sl_line:
-                                logger.warning(f"ゾーン下限逸脱（買い損切り）検知! (Price: {current_price}, SLライン: {sl_line:.2f}, ATR: {atr:.2f})")
-                                self.close_all_positions()
-                                self.send_discord_message(
-                                    f"🛑 **[{self.symbol}] 損切り実行（買い）**\n"
-                                    f"・現在価格: {current_price:.2f} < SLライン: {sl_line:.2f}\n"
-                                    f"・ゾーン: {min_p:.2f} - {max_p:.2f} (ATR: {atr:.2f})"
-                                )
-                                self.state.clear_zone(version) # 監視終了
-                                continue
-                        else:
-                            # 売りグリッドの損切り (上限突破、バッファあり)
-                            sl_line = max_p + buffer
-                            if current_price > sl_line:
-                                logger.warning(f"ゾーン上限逸脱（売り損切り）検知! (Price: {current_price}, SLライン: {sl_line:.2f}, ATR: {atr:.2f})")
-                                self.close_all_positions()
-                                self.send_discord_message(
-                                    f"🛑 **[{self.symbol}] 損切り実行（売り）**\n"
-                                    f"・現在価格: {current_price:.2f} > SLライン: {sl_line:.2f}\n"
-                                    f"・ゾーン: {min_p:.2f} - {max_p:.2f} (ATR: {atr:.2f})"
-                                )
-                                self.state.clear_zone(version) # 監視終了
-                                continue
+                        # ゾーンへの進入判定（価格がゾーン内に入った、または既にポジションが約定している）
+                        if not self.zone_entered:
+                            if min_p <= current_price <= max_p:
+                                self.zone_entered = True
+                                logger.info(f"価格がゾーン内に進入しました (Price: {current_price:.2f}, Range: {min_p:.2f} - {max_p:.2f})")
+                            elif mt5.positions_get(symbol=self.symbol):
+                                self.zone_entered = True
+                                logger.info(f"ポジション約定を検知したためゾーン進入とみなします (Price: {current_price:.2f}, Range: {min_p:.2f} - {max_p:.2f})")
 
-                    # 2. 利確判定 (一度ゾーンに進入した、かつ監視中の場合のみ、1分足確定時の終値で実行)
-                    if self.zone_entered and m1_confirmed:
-                        if is_buy:
-                            # 買いグリッドの利確 (1分足終値が上限突破、バッファなし)
-                            if m1_close_price > max_p:
-                                logger.info(f"1分足確定による利確検知（買い）! (M1終値: {m1_close_price:.2f}, TPライン: {max_p:.2f})")
-                                self.handle_breakout_exit(is_buy=True)
-                                self.state.clear_zone(version) # 監視終了
-                        else:
-                            # 売りグリッドの利確 (1分足終値が下限割れ、バッファなし)
-                            if m1_close_price < min_p:
-                                logger.info(f"1分足確定による利確検知（売り）! (M1終値: {m1_close_price:.2f}, TPライン: {min_p:.2f})")
-                                self.handle_breakout_exit(is_buy=False)
-                                self.state.clear_zone(version) # 監視終了
+                        # 1. 損切り判定 (一度ゾーンに進入した、かつ監視中の場合のみ、リアルタイム現在価格で実行)
+                        if self.zone_entered:
+                            if is_buy:
+                                # 買いグリッドの損切り (下限割れ、バッファあり)
+                                sl_line = min_p - buffer
+                                if current_price < sl_line:
+                                    logger.warning(f"ゾーン下限逸脱（買い損切り）検知! (Price: {current_price}, SLライン: {sl_line:.2f}, ATR: {atr:.2f})")
+                                    self.close_all_positions()
+                                    self.send_discord_message(
+                                        f"🛑 **[{self.symbol}] 損切り実行（買い）**\n"
+                                        f"・現在価格: {current_price:.2f} < SLライン: {sl_line:.2f}\n"
+                                        f"・ゾーン: {min_p:.2f} - {max_p:.2f} (ATR: {atr:.2f})"
+                                    )
+                                    self.state.clear_zone(version) # 監視終了
+                                    continue
+                            else:
+                                # 売りグリッドの損切り (上限突破、バッファあり)
+                                sl_line = max_p + buffer
+                                if current_price > sl_line:
+                                    logger.warning(f"ゾーン上限逸脱（売り損切り）検知! (Price: {current_price}, SLライン: {sl_line:.2f}, ATR: {atr:.2f})")
+                                    self.close_all_positions()
+                                    self.send_discord_message(
+                                        f"🛑 **[{self.symbol}] 損切り実行（売り）**\n"
+                                        f"・現在価格: {current_price:.2f} > SLライン: {sl_line:.2f}\n"
+                                        f"・ゾーン: {min_p:.2f} - {max_p:.2f} (ATR: {atr:.2f})"
+                                    )
+                                    self.state.clear_zone(version) # 監視終了
+                                    continue
+
+                        # 2. 利確判定 (一度ゾーンに進入した、かつ監視中の場合のみ、1分足確定時の終値で実行)
+                        if self.zone_entered and m1_confirmed:
+                            if is_buy:
+                                # 買いグリッドの利確 (1分足終値が上限突破、バッファなし)
+                                if m1_close_price > max_p:
+                                    logger.info(f"1分足確定による利確検知（買い）! (M1終値: {m1_close_price:.2f}, TPライン: {max_p:.2f})")
+                                    self.handle_breakout_exit(is_buy=True)
+                                    self.state.clear_zone(version) # 監視終了
+                            else:
+                                # 売りグリッドの利確 (1分足終値が下限割れ、バッファなし)
+                                if m1_close_price < min_p:
+                                    logger.info(f"1分足確定による利確検知（売り）! (M1終値: {m1_close_price:.2f}, TPライン: {min_p:.2f})")
+                                    self.handle_breakout_exit(is_buy=False)
+                                    self.state.clear_zone(version) # 監視終了
 
             time.sleep(1)
 
