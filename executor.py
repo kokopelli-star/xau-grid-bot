@@ -229,13 +229,40 @@ class GridManager:
         self.send_discord_message(discord_text)
 
 
+    def _cancel_pending_orders(self):
+        orders = mt5.orders_get(symbol=self.symbol)
+        if not orders:
+            return False
+        for order in orders:
+            result = self.send(
+                {"action": mt5.TRADE_ACTION_REMOVE, "order": order.ticket},
+                allow_nonfatal_reject=True,
+            )
+            if result.retcode in (10008, 10009, 10010):
+                continue
+            # 指値取消の瞬間に約定または消滅した場合、未約定一覧に残っていなければ競合完了として扱う
+            time.sleep(0.1)
+            remaining = mt5.orders_get(symbol=self.symbol)
+            if remaining is None or any(o.ticket == order.ticket for o in remaining):
+                logger.error(
+                    "未約定注文のキャンセルに失敗し注文が残存しています: ticket=%s, retcode=%s, comment=%s",
+                    order.ticket,
+                    result.retcode,
+                    getattr(result, "comment", ""),
+                )
+                self.binding.stop()
+                raise BindingError("注文結果未確認または拒否。追加送信を停止し本人照合が必要です。")
+            logger.info(
+                "未約定注文 %s はキャンセル送信時に既に約定または消滅していました (retcode=%s)",
+                order.ticket,
+                result.retcode,
+            )
+        return True
+
     @guarded
     def close_all_positions(self):
         # 保有ポジションと指値を全決済・全キャンセル
-        orders = mt5.orders_get(symbol=self.symbol)
-        if orders:
-            for order in orders:
-                self.send({"action": mt5.TRADE_ACTION_REMOVE, "order": order.ticket})
+        self._cancel_pending_orders()
 
         positions = mt5.positions_get(symbol=self.symbol)
         if positions:
@@ -297,10 +324,7 @@ class GridManager:
     @guarded
     def handle_breakout_exit(self, is_buy):
         # 1. 未約定の注文（指値）を全てキャンセル
-        orders = mt5.orders_get(symbol=self.symbol)
-        if orders:
-            for order in orders:
-                self.send({"action": mt5.TRADE_ACTION_REMOVE, "order": order.ticket})
+        if self._cancel_pending_orders():
             logger.info("未約定の指値注文をすべてキャンセルしました")
 
         # 2. ポジション取得

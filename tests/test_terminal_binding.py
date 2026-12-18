@@ -106,7 +106,7 @@ class LegacyGuardIntegrationTests(unittest.TestCase):
                 and n.func.attr=='order_send']
         self.assertEqual(direct,[])
         self.assertEqual(sum(isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=='send'
-                             and isinstance(n.func.value,ast.Name) and n.func.value.id=='self' for n in ast.walk(tree)),7)
+                             and isinstance(n.func.value,ast.Name) and n.func.value.id=='self' for n in ast.walk(tree)),6)
 
     def test_guard_rejects_every_public_trade_entrypoint(self):
         from executor import GridManager

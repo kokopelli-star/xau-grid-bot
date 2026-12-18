@@ -459,5 +459,56 @@ class TestGridManager(unittest.TestCase):
         self.assertTrue(self.manager.half_close_done)
         self.assertTrue(any("部分利確" in call.args[0] for call in mock_discord.call_args_list))
 
+    @patch('executor.time.sleep')
+    @patch('executor.mt5')
+    def test_breakout_exit_pending_cancel_race_filled_does_not_stop_bot(self, mock_mt5, mock_sleep):
+        """指値キャンセル中にちょうど約定してInvalid request(10013)が返った場合、未約定注文が消えていれば停止せず後続の建玉管理へ進むこと"""
+        order1 = MagicMock(ticket=9001)
+        order2 = MagicMock(ticket=9002)
+        pos_filled = MagicMock(ticket=9002, volume=0.02, price_open=3678.73, tp=0.0, type=0)
+
+        # 初回 orders_get は2件、9002 のキャンセル拒否後の再確認 orders_get は空（約定済み）
+        mock_mt5.orders_get.side_effect = [[order1, order2], []]
+        mock_mt5.positions_get.return_value = [pos_filled]
+        mock_mt5.TRADE_ACTION_REMOVE = 8
+        mock_mt5.TRADE_ACTION_SLTP = 6
+        mock_mt5.TRADE_RETCODE_DONE = 10009
+        mock_mt5.symbol_info.return_value.trade_stops_level = 0
+        mock_mt5.symbol_info.return_value.point = 0.01
+
+        tick = MagicMock(bid=3679.50, ask=3679.70)
+        mock_mt5.symbol_info_tick.return_value = tick
+
+        done = MagicMock(retcode=10009, comment="Done")
+        race_reject = MagicMock(retcode=10013, comment="Invalid request")
+        mock_mt5.order_send.side_effect = [done, race_reject, done]
+
+        with patch.object(self.manager, 'send_discord_message') as mock_discord:
+            self.manager.handle_breakout_exit(is_buy=True)
+
+        self.manager.binding.stop.assert_not_called()
+        sl_calls = [c[0][0] for c in mock_mt5.order_send.call_args_list if c[0][0].get("action") == 6]
+        self.assertEqual(len(sl_calls), 1)
+        self.assertEqual(sl_calls[0]["position"], 9002)
+        self.assertEqual(sl_calls[0]["sl"], 3678.73)
+        mock_discord.assert_called_once()
+
+    @patch('executor.time.sleep')
+    @patch('executor.mt5')
+    def test_pending_cancel_reject_when_order_still_remains_stops_bot(self, mock_mt5, mock_sleep):
+        """指値キャンセルが拒否され、再確認でも未約定注文が残存している場合は異常停止ガードが作動すること"""
+        order1 = MagicMock(ticket=9010)
+        mock_mt5.orders_get.side_effect = [[order1], [order1]]
+        mock_mt5.TRADE_ACTION_REMOVE = 8
+
+        reject = MagicMock(retcode=10013, comment="Invalid request")
+        mock_mt5.order_send.return_value = reject
+
+        with patch.object(self.manager, 'send_discord_message'):
+            with self.assertRaises(BindingError):
+                self.manager.handle_breakout_exit(is_buy=True)
+
+        self.assertTrue(self.manager.binding.stop.called)
+
 if __name__ == '__main__':
     unittest.main()
